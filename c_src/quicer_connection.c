@@ -423,6 +423,8 @@ _IRQL_requires_max_(DISPATCH_LEVEL)
       enif_mutex_lock(c_ctx->lock);
       safe_dump_conn_tls_secrets(c_ctx);
       c_ctx->is_closed = TRUE; // client shutdown completed
+      c_ctx->is_startable = FALSE;
+      c_ctx->is_shutdown_complete = TRUE;
       enif_mutex_unlock(c_ctx->lock);
 
       CXPLAT_DBG_ASSERT(c_ctx->Connection);
@@ -539,6 +541,7 @@ ServerConnectionCallback(HQUIC Connection,
       enif_mutex_lock(c_ctx->lock);
       safe_dump_conn_tls_secrets(c_ctx);
       c_ctx->is_closed = TRUE;
+      c_ctx->is_shutdown_complete = TRUE;
       enif_mutex_unlock(c_ctx->lock);
 
       put_conn_handle(c_ctx);
@@ -602,8 +605,8 @@ open_connectionX(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
       goto exit;
     }
 
-  // It is safe to use r_ctx here since
-  // it is passed as argument which beam still has reference to
+  c_ctx->is_startable = TRUE;
+  // Transfer the acquired registration reference to the connection.
   CONN_LINK_REGISTRATION(c_ctx, r_ctx);
 
   enif_mutex_lock(r_ctx->lock);
@@ -656,6 +659,7 @@ async_connect3(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
   QuicerRegistrationCTX *r_ctx = NULL;
   BOOLEAN is_reuse_handle = FALSE;
   BOOLEAN is_locked = FALSE;
+  BOOLEAN has_call_ref = FALSE;
 
   int port = 0;
   char host[256] = { 0 };
@@ -680,16 +684,28 @@ async_connect3(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
       /* Reuse c_ctx from existing connection handle */
       if (enif_get_resource(env, eHandle, ctx_connection_t, (void **)&c_ctx))
         {
-          assert(c_ctx->is_closed);
-          assert(c_ctx->owner);
-          // r_ctx is already kept when open the connection
-          r_ctx = c_ctx->r_ctx;
-          // @NOTE: get reg handle for this fun call, put it before return
-          if (!get_reg_handle(r_ctx))
+          if (!get_conn_handle(c_ctx))
             {
-              c_ctx->r_ctx = NULL;
-              return ERROR_TUPLE_2(ATOM_QUIC_REGISTRATION);
+              return ERROR_TUPLE_2(ATOM_CLOSED);
             }
+          has_call_ref = TRUE;
+          enif_mutex_lock(c_ctx->lock);
+          is_locked = TRUE;
+          if (!c_ctx->is_startable)
+            {
+              res = ERROR_TUPLE_2(c_ctx->is_closed ? ATOM_CLOSED
+                                                   : ATOM_ERROR_INVALID_STATE);
+              goto Exit;
+            }
+          if (!c_ctx->Connection || !c_ctx->owner || !c_ctx->r_ctx)
+            {
+              res = ERROR_TUPLE_2(ATOM_ERROR_INVALID_STATE);
+              goto Exit;
+            }
+          // Claim this one-shot start while holding the mutex. The call
+          // reference keeps the connection and its registration alive.
+          c_ctx->is_startable = FALSE;
+          r_ctx = c_ctx->r_ctx;
           is_reuse_handle = TRUE;
         }
       else
@@ -738,15 +754,6 @@ async_connect3(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
   CXPLAT_FRE_ASSERT(r_ctx);
   CXPLAT_FRE_ASSERT(c_ctx);
 
-  // Now we have c_ctx either
-  // a) passed in as handle
-  // b) newly allocated
-  if (is_reuse_handle)
-    {
-      enif_mutex_lock(c_ctx->lock);
-      is_locked = TRUE;
-    }
-
   Registration = r_ctx->Registration;
   CXPLAT_DBG_ASSERT(Registration);
   CXPLAT_DBG_ASSERT(c_ctx->owner);
@@ -782,6 +789,10 @@ async_connect3(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
   // Open Connection if not reused
   if (!is_reuse_handle)
     {
+      // ConnectionOpen publishes the callback. Keep a separate call
+      // reference until setup returns, even if shutdown completes meanwhile.
+      has_call_ref = get_conn_handle(c_ctx);
+      CXPLAT_FRE_ASSERT(has_call_ref);
       if (QUIC_FAILED(Status = MsQuic->ConnectionOpen(Registration,
                                                       ClientConnectionCallback,
                                                       c_ctx,
@@ -798,6 +809,11 @@ async_connect3(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
           // we could only lock it after resume ticket is set
           enif_mutex_lock(c_ctx->lock);
           is_locked = TRUE;
+          if (c_ctx->is_shutdown_complete)
+            {
+              res = ERROR_TUPLE_2(ATOM_CLOSED);
+              goto Exit;
+            }
           if (!IS_SAME_TERM(ATOM_OK, res))
             {
               goto Error;
@@ -854,42 +870,50 @@ async_connect3(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
                                             host,
                                             port)))
     {
-      AcceptorDestroy(c_ctx->owner);
-      c_ctx->owner = NULL;
-
-      if (Status != QUIC_STATUS_INVALID_PARAMETER)
-        {
-          c_ctx->Connection = NULL;
-        }
-
+      // A synchronous start failure does not close the native handle.
+      // Keep it and the owner valid for outstanding callers and callbacks.
       res = ERROR_TUPLE_2(ATOM_CONN_START_ERROR);
       TP_NIF_3(start_fail, (uintptr_t)(c_ctx->Connection), Status);
       goto Error;
     }
 
   eHandle = enif_make_resource(env, c_ctx);
-
-  enif_mutex_unlock(c_ctx->lock);
-
-  if (is_reuse_handle)
-    {
-      put_reg_handle(r_ctx);
-    }
-
-  return SUCCESS(eHandle);
+  res = SUCCESS(eHandle);
+  goto Exit;
 
 Error:
+  if (!is_locked)
+    {
+      enif_mutex_lock(c_ctx->lock);
+      is_locked = TRUE;
+    }
+  c_ctx->is_closed = TRUE;
+  c_ctx->is_startable = FALSE;
+  enif_mutex_unlock(c_ctx->lock);
+  is_locked = FALSE;
+  if (c_ctx->Connection)
+    {
+      // Shutdown completion alone releases the lifecycle reference. It may
+      // already be queued by another caller or registration shutdown; never
+      // also release that reference here. Pre-start streams must drain too.
+      MsQuic->ConnectionShutdown(
+          c_ctx->Connection, QUIC_CONNECTION_SHUTDOWN_FLAG_SILENT, 0);
+    }
+  else
+    {
+      // No native handle/callback owns the initial reference yet.
+      put_conn_handle(c_ctx);
+    }
+
+Exit:
   if (is_locked)
     {
       enif_mutex_unlock(c_ctx->lock);
     }
-  if (is_reuse_handle)
+  if (has_call_ref)
     {
-      // we get the handle at the begining of this function
-      put_reg_handle(r_ctx);
+      put_conn_handle(c_ctx);
     }
-  c_ctx->is_closed = TRUE;
-  put_conn_handle(c_ctx);
   return res;
 }
 

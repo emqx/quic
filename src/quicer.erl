@@ -397,7 +397,14 @@ close_listener(Listener, Timeout) ->
 ) ->
     {ok, connection_handle()}
     | {ok, connection_handle(), cert_and_chain()}
-    | {error, conn_open_error | config_error | conn_start_error | timeout | nst_not_found}
+    | {error,
+        conn_open_error
+        | config_error
+        | conn_start_error
+        | closed
+        | invalid_state
+        | timeout
+        | nst_not_found}
     | {error, transport_down, transport_shutdown_props()}.
 connect(Host, Port, Opts, Timeout) when is_list(Opts) ->
     connect(Host, Port, maps:from_list(Opts), Timeout);
@@ -430,6 +437,10 @@ connect(Host, Port, Opts, Timeout) when is_map(Opts) ->
 %% Initiate New Connection (Client)
 %%
 %% Async variant of connect/4
+%% A handle returned by open_connection/0 can be started once. Reusing a
+%% started handle returns invalid_state; a failed or closed handle returns closed.
+%% A setup failure shuts down the native handle asynchronously. The owner
+%% may still receive its normal closed event after the error is returned.
 %% @see connect/4
 %% @end
 -spec async_connect(
@@ -438,7 +449,7 @@ connect(Host, Port, Opts, Timeout) when is_map(Opts) ->
     conn_opts()
 ) ->
     {ok, connection_handle()}
-    | {error, conn_open_error | config_error | conn_start_error}.
+    | {error, conn_open_error | config_error | conn_start_error | closed | invalid_state}.
 async_connect(Host, Port, Opts) when is_list(Opts) ->
     async_connect(Host, Port, maps:from_list(Opts));
 async_connect(Host, Port, Opts) when is_tuple(Host) ->

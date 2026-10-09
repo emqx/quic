@@ -135,10 +135,16 @@ typedef struct QuicerConnCTX
   ErlNifMutex *lock;
   QUIC_TLS_SECRETS *TlsSecrets;
   QUIC_BUFFER *ResumptionTicket;
-  // Connection handle closed flag
-  // false means the handle is invalid
+  // TRUE before start and after setup failure/shutdown. This alone does not
+  // distinguish an unstarted handle from one that must never be restarted.
   BOOLEAN is_closed;
   BOOLEAN custom_verify;
+  // Protected by lock after publication. Only open_connection makes a
+  // context startable; a start attempt or shutdown consumes it permanently.
+  BOOLEAN is_startable;
+  // Unlike is_closed (also true before start), records completed shutdown.
+  // Protected by lock; lets setup detect shutdown during ConnectionOpen.
+  BOOLEAN is_shutdown_complete;
   // track lifetime of Connection handle
   CXPLAT_REF_COUNT ref_count;
   uint32_t event_mask;
