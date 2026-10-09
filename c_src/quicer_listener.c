@@ -336,8 +336,6 @@ listen2(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
       l_ctx->r_ctx = &G_r_ctx;
     }
 
-  LISTENER_LINK_REGISTRATION(l_ctx, l_ctx->r_ctx);
-
   CXPLAT_DBG_ASSERT(l_ctx->r_ctx);
   // Set owner for l_ctx
   if (!enif_self(env, &(l_ctx->listenerPid)))
@@ -348,6 +346,11 @@ listen2(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
 
   Registration = l_ctx->r_ctx->Registration;
   l_ctx->config_ctx = init_config_ctx();
+  if (!l_ctx->config_ctx)
+    {
+      ret = ERROR_TUPLE_2(ATOM_ERROR_NOT_ENOUGH_MEMORY);
+      goto exit;
+    }
 
   // Now load server config
   ret = ServerLoadConfiguration(env,
@@ -436,6 +439,9 @@ listen2(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
   ERL_NIF_TERM listenHandle = enif_make_resource(env, l_ctx);
   // @TODO move it to earlier?
   free_certificate(&CredConfig);
+  // Publish only after setup, with the return term already keeping the VM
+  // allocation alive if an enumerator immediately closes the listener.
+  LISTENER_LINK_REGISTRATION(l_ctx, l_ctx->r_ctx);
   return OK_TUPLE_2(listenHandle);
 
 exit: // errors..
@@ -466,9 +472,9 @@ close_listener1(ErlNifEnv *env,
       return ERROR_TUPLE_2(ATOM_CLOSED);
     }
 
-  enif_mutex_unlock(l_ctx->lock);
-
+  // Claim the lifecycle reference exactly once; close itself runs unlocked.
   l_ctx->is_closed = TRUE;
+  enif_mutex_unlock(l_ctx->lock);
   put_listener_handle(l_ctx);
   ret = ATOM_CLOSED;
   return ret;
@@ -503,7 +509,6 @@ stop_listener1(ErlNifEnv *env,
 exit:
   enif_mutex_unlock(l_ctx->lock);
   put_listener_handle(l_ctx);
-  CXPLAT_FRE_ASSERT(l_ctx->ref_count > 0);
   return ret;
 }
 
@@ -524,6 +529,8 @@ start_listener3(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
   // Return value
   ERL_NIF_TERM ret = ATOM_OK;
   QUIC_STATUS Status = QUIC_STATUS_SUCCESS;
+
+  QuicerConfigCTX *old_config_ctx = NULL;
 
   CXPLAT_FRE_ASSERT(argc == 3);
 
@@ -572,11 +579,18 @@ start_listener3(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
   // ===================================================
   // Safe to access l_ctx now
   // ===================================================
+  if (!get_listener_handle(l_ctx))
+    {
+      free_certificate(&CredConfig);
+      enif_release_resource(new_config_ctx);
+      return ERROR_TUPLE_2(ATOM_CLOSED);
+    }
   enif_mutex_lock(l_ctx->lock);
 
-  if (!l_ctx->Listener)
+  if (l_ctx->is_closed)
     {
       ret = ERROR_TUPLE_2(ATOM_CLOSED);
+      free_certificate(&CredConfig);
       enif_release_resource(new_config_ctx);
       goto exit;
     }
@@ -594,8 +608,6 @@ start_listener3(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
       ret = ERROR_TUPLE_2(ret);
       goto exit;
     }
-
-  QuicerConfigCTX *old_config_ctx = l_ctx->config_ctx;
 
   // Now we swap the config
 
@@ -619,13 +631,18 @@ start_listener3(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
     }
   l_ctx->is_stopped = FALSE;
 
+  old_config_ctx = l_ctx->config_ctx;
   l_ctx->config_ctx = new_config_ctx;
   // the ongoing handshake will be completed with the old config
   // @TODO We should close config ASAP to make acceptor fail
-  put_config_handle(old_config_ctx);
 
 exit:
   enif_mutex_unlock(l_ctx->lock);
+  if (old_config_ctx)
+    {
+      put_config_handle(old_config_ctx);
+    }
+  put_listener_handle(l_ctx);
   return ret;
 }
 
@@ -638,10 +655,6 @@ get_listenersX(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
   BOOLEAN isGlobal = argc == 0 ? TRUE : FALSE;
   if (isGlobal)
     {
-      if (!get_reg_handle(&G_r_ctx))
-        {
-          return res;
-        }
       r_ctx = &G_r_ctx;
     }
   else
@@ -651,20 +664,34 @@ get_listenersX(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
           return ERROR_TUPLE_2(ATOM_BADARG);
         }
     }
+  if (!get_reg_handle(r_ctx))
+    {
+      return res;
+    }
   enif_mutex_lock(r_ctx->lock);
   CXPLAT_LIST_ENTRY *Entry = r_ctx->Listeners.Flink;
   while (Entry != &r_ctx->Listeners)
     {
       QuicerListenerCTX *l_ctx = CXPLAT_CONTAINING_RECORD(
           Entry, QuicerListenerCTX, RegistrationLink);
-      res = enif_make_list_cell(env, enif_make_resource(env, l_ctx), res);
+      if (get_listener_handle(l_ctx))
+        {
+          res = enif_make_list_cell(env, enif_make_resource(env, l_ctx), res);
+        }
       Entry = Entry->Flink;
     }
   enif_mutex_unlock(r_ctx->lock);
-  if (isGlobal)
+  // Final listener release may need the registration mutex to unlink.
+  ERL_NIF_TERM head, tail = res;
+  while (enif_get_list_cell(env, tail, &head, &tail))
     {
-      put_reg_handle(r_ctx);
+      QuicerListenerCTX *l_ctx = NULL;
+      if (enif_get_resource(env, head, ctx_listener_t, (void **)&l_ctx))
+        {
+          put_listener_handle(l_ctx);
+        }
     }
+  put_reg_handle(r_ctx);
   return res;
 }
 

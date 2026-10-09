@@ -60,6 +60,13 @@ limitations under the License.
     }                                                                         \
   while (0)
 
+// Lifetime/lock discipline: acquire a native reference before using native
+// fields or locking mutable state. Release potentially final references after
+// unlocking context/registration mutexes. Enumeration pins under the registry
+// mutex and puts outside it. Blocking connection/stream GetParam/SetParam must
+// run without context locks (native-worker inline calls are the exception).
+// Queued Start/Send/Shutdown/Receive calls do not wait for callbacks; never
+// request inline shutdown while holding a context mutex.
 #define LOCAL_REFCNT(XX) XX
 #define DESTRUCT_REFCNT(XX) XX
 #define CALLBACK_DESTRUCT_REFCNT(XX) DESTRUCT_REFCNT(XX)

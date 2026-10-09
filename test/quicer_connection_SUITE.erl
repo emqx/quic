@@ -539,6 +539,52 @@ tc_conn_basic(Config) ->
         ct:fail("timeout waiting for DOWN from run process")
     end.
 
+tc_listener_close_races(Config) ->
+    Opts = default_listen_opts(Config),
+    lists:foreach(
+        fun(_) ->
+            {ok, Listener} = quicer:listen(0, Opts),
+            Results = run_start_race(
+                lists:duplicate(
+                    8,
+                    fun() -> quicer_nif:close_listener(Listener) end
+                )
+            ),
+            ?assertEqual([closed], [R || R <- Results, R =:= closed]),
+            ?assertEqual(7, length([R || R <- Results, R =:= {error, closed}])),
+            ?assertEqual({error, closed}, quicer:getopt(Listener, local_address)),
+            {ok, Restarted} = quicer:listen(0, Opts),
+            ok = quicer:stop_listener(Restarted),
+            [Start, closed] = run_start_race([
+                fun() -> quicer:start_listener(Restarted, 0, Opts) end,
+                fun() -> quicer_nif:close_listener(Restarted) end
+            ]),
+            ?assert(lists:member(Start, [ok, {error, closed}])),
+            ?assertEqual({error, closed}, quicer:start_listener(Restarted, 0, Opts))
+        end,
+        lists:seq(1, 20)
+    ),
+    Reg = proplists:get_value(quic_registration, Config, global),
+    ?assertEqual([], quicer:get_listeners(Reg)).
+
+tc_global_registration_lifecycle(_Config) ->
+    Results = run_start_race(
+        lists:duplicate(4, fun() ->
+            lists:foreach(
+                fun(_) ->
+                    ok = quicer_nif:reg_open(),
+                    Close = quicer_nif:reg_close(),
+                    ?assert(Close =:= ok orelse is_integer(Close))
+                end,
+                lists:seq(1, 20)
+            )
+        end)
+    ),
+    ?assertEqual([ok, ok, ok, ok], Results),
+    ok = quicer_nif:reg_open(),
+    ?assertEqual([], quicer:get_connections()),
+    ?assertEqual(0, quicer:count_reg_conns(global)).
+
 tc_config_during_start(Config) ->
     Parent = self(),
     Port = select_port(),

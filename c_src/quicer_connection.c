@@ -1899,10 +1899,6 @@ get_connectionsX(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
   put_conn_handles(env, res);
   put_reg_handle(r_ctx); // get_connectionsX
 
-  if (argc == 0) // use global registration
-    {
-      pthread_mutex_unlock(&GRegLock);
-    }
   return res;
 }
 
@@ -1941,10 +1937,6 @@ count_reg_connsX(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
   put_reg_handle(r_ctx); // conn count
 
 exit:
-  if (argc == 0) // use global registration
-    {
-      pthread_mutex_unlock(&GRegLock);
-    }
   return res;
 }
 

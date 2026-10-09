@@ -35,8 +35,11 @@ registration(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
   QUIC_STATUS status;
   ERL_NIF_TERM res = ATOM_OK;
 
+  // Same order as closeLib: library lock, then global-registration lock.
+  pthread_mutex_lock(&MsQuicLock);
   if (!MsQuic)
     {
+      pthread_mutex_unlock(&MsQuicLock);
       return ERROR_TUPLE_2(ATOM_ERROR_INVALID_STATE);
     }
 
@@ -48,6 +51,7 @@ registration(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
       if (!parse_reg_conf(eprofile, &RegConfig))
         {
           pthread_mutex_unlock(&GRegLock);
+          pthread_mutex_unlock(&MsQuicLock);
           return ERROR_TUPLE_2(ATOM_BADARG);
         }
     }
@@ -76,9 +80,11 @@ registration(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
       put_reg_handle(&G_r_ctx);
     }
   pthread_mutex_unlock(&GRegLock);
+  pthread_mutex_unlock(&MsQuicLock);
   return ATOM_OK;
 exit:
   pthread_mutex_unlock(&GRegLock);
+  pthread_mutex_unlock(&MsQuicLock);
   return res;
 }
 
@@ -92,6 +98,7 @@ deregistration(ErlNifEnv *env,
 {
   ERL_NIF_TERM res = ATOM_OK;
   pthread_mutex_lock(&MsQuicLock);
+  pthread_mutex_lock(&GRegLock);
   if (!MsQuic)
     {
       res = ERROR_TUPLE_2(ATOM_BADARG);
@@ -121,6 +128,7 @@ deregistration(ErlNifEnv *env,
       deinit_r_ctx(&G_r_ctx);
     }
 exit:
+  pthread_mutex_unlock(&GRegLock);
   pthread_mutex_unlock(&MsQuicLock);
   return res;
 }
