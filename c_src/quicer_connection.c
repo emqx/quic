@@ -1712,18 +1712,24 @@ handle_connection_event_peer_certificate_received(QuicerConnCTX *c_ctx,
   X509 *cert = (X509 *)Event->PEER_CERTIFICATE_RECEIVED.Certificate;
   X509_STORE_CTX *chains = Event->PEER_CERTIFICATE_RECEIVED.Chain;
 
-  // Preserve cert in ctx
-  if (c_ctx->peer_cert)
+  // Publish the retained certificate under the same lock as peercert1.
+  // The event's certificate remains owned by MsQuic throughout this callback.
+  X509 *new_cert = X509_dup(cert);
+  if (cert && !new_cert)
     {
-      X509_free(c_ctx->peer_cert);
+      return QUIC_STATUS_OUT_OF_MEMORY;
     }
-  c_ctx->peer_cert = X509_dup(cert);
+  enif_mutex_lock(c_ctx->lock);
+  X509 *old_cert = c_ctx->peer_cert;
+  c_ctx->peer_cert = new_cert;
+  enif_mutex_unlock(c_ctx->lock);
+  X509_free(old_cert);
 
   if (c_ctx->custom_verify)
     {
       ErlNifEnv *env = c_ctx->env;
       ERL_NIF_TERM ConnHandle = enif_make_resource(env, c_ctx);
-      ERL_NIF_TERM DerCert = x509_cert_to_ebinary(env, c_ctx->peer_cert);
+      ERL_NIF_TERM DerCert = x509_cert_to_ebinary(env, cert);
 
       ERL_NIF_TERM report = make_event(
           env,

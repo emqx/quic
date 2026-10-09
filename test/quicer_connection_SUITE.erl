@@ -539,6 +539,82 @@ tc_conn_basic(Config) ->
         ct:fail("timeout waiting for DOWN from run process")
     end.
 
+tc_peercert_during_handshake(Config) ->
+    Parent = self(),
+    Port = select_port(),
+    {Server, ServerRef} = spawn_monitor(fun() -> simple_conn_server(Parent, Config, Port) end),
+    receive
+        listener_ready -> ok
+    after 1000 -> ct:fail(listener_timeout)
+    end,
+    {ok, Conn} = quicer_nif:open_connection(maps:from_list(Config)),
+    Readers = [
+        spawn_monitor(fun() ->
+            ?assertEqual({error, no_peercert}, quicer:peercert(Conn)),
+            Parent ! {reader_ready, self()},
+            cert_read_loop(Conn, false)
+        end)
+     || _ <- lists:seq(1, 4)
+    ],
+    lists:foreach(
+        fun({Pid, _}) ->
+            receive
+                {reader_ready, Pid} -> ok
+            after 1000 -> ct:fail(reader_timeout)
+            end
+        end,
+        Readers
+    ),
+    {ok, Conn, {Cert, _}} = quicer:connect(
+        "localhost",
+        Port,
+        [{handle, Conn}, {custom_verify, true} | default_conn_opts(Config)],
+        5000
+    ),
+    ?assertEqual({ok, Cert}, quicer:peercert(Conn)),
+    lists:foreach(fun({Pid, _}) -> Pid ! {expect_cert, Cert} end, Readers),
+    lists:foreach(
+        fun({Pid, _}) ->
+            receive
+                {cert_seen, Pid} -> ok
+            after 1000 -> ct:fail(cert_timeout)
+            end
+        end,
+        Readers
+    ),
+    ok = quicer:complete_cert_validation(Conn, true, ?QUIC_TLS_ALERT_CODE_SUCCESS),
+    %% Wait for the server handshake too, not just the local verification call.
+    Server ! peercert,
+    receive
+        {Server, peercert, _} -> ok
+    after 5000 -> ct:fail(server_handshake_timeout)
+    end,
+    ok = quicer:close_connection(Conn),
+    %% Part 1 still uses reference-only admission. Let polling readers
+    %% quiesce so their overlapping references cannot delay native close.
+    lists:foreach(fun({Pid, _}) -> Pid ! stop end, Readers),
+    lists:foreach(fun({_, Ref}) -> ensure_server_exit_normal(Ref) end, Readers),
+    wait_conn_closed(Conn, 1000),
+    Server ! done,
+    ensure_server_exit_normal(ServerRef).
+
+cert_read_loop(Conn, Seen) ->
+    receive
+        stop ->
+            ?assert(Seen);
+        {expect_cert, Cert} ->
+            ?assertEqual({ok, Cert}, quicer:peercert(Conn)),
+            {ok, Owner} = quicer:get_conn_owner(Conn),
+            Owner ! {cert_seen, self()},
+            cert_read_loop(Conn, true)
+    after 0 ->
+        case quicer:peercert(Conn) of
+            {error, closed} -> ?assert(Seen);
+            {error, no_peercert} -> cert_read_loop(Conn, Seen);
+            {ok, Der} when is_binary(Der) -> cert_read_loop(Conn, Seen)
+        end
+    end.
+
 tc_peercert_stream_owner_exit(Config) ->
     Port = select_port(),
     Parent = self(),
