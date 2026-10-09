@@ -540,6 +540,13 @@ copy_stream_handle(ErlNifEnv *env,
       return enif_make_badarg(env);
     }
   assert(ctx != NULL);
-  enif_make_copy(ctx->env, ctx->eHandle);
+  if (!get_stream_handle(ctx))
+    {
+      return ERROR_TUPLE_2(ATOM_CLOSED);
+    }
+  // eHandle lives in immutable imm_env, retained by the native pin. Copy into
+  // the calling process's environment, never the mutable callback environment.
+  enif_make_copy(env, ctx->eHandle);
+  put_stream_handle(ctx);
   return ATOM_OK;
 }

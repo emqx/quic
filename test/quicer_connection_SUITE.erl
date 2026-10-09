@@ -540,6 +540,35 @@ tc_conn_basic(Config) ->
         ct:fail("timeout waiting for DOWN from run process")
     end.
 
+tc_copy_stream_handle_closed(Config) ->
+    {ok, Conn} = quicer_nif:open_connection(maps:from_list(Config)),
+    {ok, Stream} = quicer:start_stream(Conn, [{active, false}]),
+    ok = quicer_nif:copy_stream_handle(Stream),
+    ?assertError(badarg, quicer_nif:copy_stream_handle(not_a_stream)),
+    Copies = fun() ->
+        lists:foreach(
+            fun(_) ->
+                ?assert(lists:member(quicer_nif:copy_stream_handle(Stream), [ok, {error, closed}]))
+            end,
+            lists:seq(1, 1000)
+        )
+    end,
+    Results = run_start_race([
+        Copies,
+        Copies,
+        Copies,
+        fun() -> quicer:async_shutdown_connection(Conn, 0, 0) end
+    ]),
+    ?assertEqual([ok, ok, ok, ok], Results),
+    wait_conn_closed(Stream, 1000),
+    lists:foreach(
+        fun(_) ->
+            ?assertEqual({error, closed}, quicer_nif:copy_stream_handle(Stream))
+        end,
+        lists:seq(1, 100)
+    ),
+    wait_conn_closed(Conn, 1000).
+
 tc_stream_id_during_start(Config) ->
     Parent = self(),
     Port = select_port(),

@@ -455,7 +455,8 @@ count_reg_conns() ->
 count_reg_conns(_RegHandle) ->
     erlang:nif_error(nif_library_not_loaded).
 
--spec copy_stream_handle(stream_handle()) -> {ok, stream_handle()} | {error, badarg}.
+%% Diagnostic copy exercise; retains the historical ok result for live streams.
+-spec copy_stream_handle(stream_handle()) -> ok | {error, closed}.
 copy_stream_handle(_H) ->
     erlang:nif_error(nif_library_not_loaded).
 
