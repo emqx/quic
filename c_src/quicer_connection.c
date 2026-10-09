@@ -124,11 +124,16 @@ peercert1(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
   ERL_NIF_TERM res = ATOM_UNDEFINED;
   void *q_ctx;
   QuicerConnCTX *c_ctx;
+  QuicerStreamCTX *s_ctx = NULL;
 
   if (enif_get_resource(env, ctx, ctx_stream_t, &q_ctx))
     {
-      // @FIXME: get s_ctx handle first.
-      c_ctx = ((QuicerStreamCTX *)q_ctx)->c_ctx;
+      s_ctx = (QuicerStreamCTX *)q_ctx;
+      if (!LOCAL_REFCNT(get_stream_handle(s_ctx)))
+        {
+          return ERROR_TUPLE_2(ATOM_CLOSED);
+        }
+      c_ctx = s_ctx->c_ctx;
     }
   else if (enif_get_resource(env, ctx, ctx_connection_t, &q_ctx))
     {
@@ -141,7 +146,8 @@ peercert1(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
 
   if (!c_ctx || !LOCAL_REFCNT(get_conn_handle(c_ctx)))
     {
-      return ERROR_TUPLE_2(ATOM_CLOSED);
+      res = ERROR_TUPLE_2(ATOM_CLOSED);
+      goto exit_stream;
     }
 
   assert(c_ctx);
@@ -157,6 +163,11 @@ peercert1(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
 exit:
   enif_mutex_unlock(c_ctx->lock);
   LOCAL_REFCNT(put_conn_handle(c_ctx));
+exit_stream:
+  if (s_ctx)
+    {
+      LOCAL_REFCNT(put_stream_handle(s_ctx));
+    }
   return res;
 }
 

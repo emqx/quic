@@ -236,6 +236,70 @@ tc_conn_basic(Config) ->
         ct:fail("timeout waiting for DOWN from run process")
     end.
 
+tc_peercert_stream_owner_exit(Config) ->
+    Port = select_port(),
+    Parent = self(),
+    {Server, ServerRef} = spawn_monitor(fun() -> simple_conn_server(Parent, Config, Port) end),
+    receive
+        listener_ready -> ok
+    after 1000 ->
+        ct:fail(listener_timeout)
+    end,
+    {Owner, OwnerRef} = spawn_monitor(fun() ->
+        {ok, Conn} = quicer:connect("localhost", Port, default_conn_opts(Config), 5000),
+        {ok, Stream} = quicer:start_stream(Conn, [{active, false}]),
+        Parent ! {stream, self(), Stream},
+        receive
+            stop -> ok
+        after 10000 ->
+            ct:fail(owner_timeout)
+        end
+    end),
+    Stream =
+        receive
+            {stream, Owner, S} -> S
+        after 6000 ->
+            ct:fail(stream_timeout)
+        end,
+    %% Only the owner process retains the Erlang connection term. Readers
+    %% retain the stream while owner exit tears down the native connection.
+    Readers = [
+        spawn_monitor(fun() ->
+            ?assertEqual({error, no_peercert}, quicer:peercert(Stream)),
+            Parent ! {reader_ready, self()},
+            peercert_until_closed(Stream, 1000)
+        end)
+     || _ <- lists:seq(1, 4)
+    ],
+    lists:foreach(
+        fun({Pid, _}) ->
+            receive
+                {reader_ready, Pid} -> ok
+            after 1000 ->
+                ct:fail(reader_timeout)
+            end
+        end,
+        Readers
+    ),
+    Owner ! stop,
+    ensure_server_exit_normal(OwnerRef),
+    lists:foreach(fun({_, Ref}) -> ensure_server_exit_normal(Ref) end, Readers),
+    ?assertEqual({error, closed}, quicer:peercert(Stream)),
+    Server ! done,
+    ensure_server_exit_normal(ServerRef).
+
+peercert_until_closed(_Stream, 0) ->
+    ct:fail(stream_not_closed);
+peercert_until_closed(Stream, Attempts) ->
+    case quicer:peercert(Stream) of
+        {error, closed} ->
+            ok;
+        Result ->
+            ?assertEqual({error, no_peercert}, Result),
+            timer:sleep(1),
+            peercert_until_closed(Stream, Attempts - 1)
+    end.
+
 run_tc_conn_basic(Config) ->
     Port = select_port(),
     Owner = self(),
