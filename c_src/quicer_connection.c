@@ -116,6 +116,24 @@ ERL_NIF_TERM parse_conn_event_mask(ErlNifEnv *env,
 
 QUIC_STATUS selected_owner_unreachable(QuicerStreamCTX *s_ctx);
 
+int
+send_to_conn_owner(QuicerConnCTX *c_ctx, ERL_NIF_TERM report)
+{
+  enif_mutex_lock(c_ctx->lock);
+  int sent = c_ctx->owner && enif_send(NULL, &c_ctx->owner->Pid, NULL, report);
+  enif_mutex_unlock(c_ctx->lock);
+  return sent;
+}
+
+static BOOLEAN
+conn_event_enabled(QuicerConnCTX *c_ctx, uint32_t mask)
+{
+  enif_mutex_lock(c_ctx->lock);
+  BOOLEAN enabled = (c_ctx->event_mask & mask) != 0;
+  enif_mutex_unlock(c_ctx->lock);
+  return enabled;
+}
+
 ERL_NIF_TERM
 peercert1(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
 {
@@ -907,7 +925,7 @@ async_connect3(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
   if (!c_ctx->is_monitored
       && 0
              == enif_monitor_process(
-                 NULL, c_ctx, &c_ctx->owner->Pid, &c_ctx->owner_mon))
+                 env, c_ctx, &c_ctx->owner->Pid, &c_ctx->owner_mon))
     {
       c_ctx->is_monitored = TRUE;
     }
@@ -1193,7 +1211,10 @@ async_handshake_X(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
           goto exit;
         }
 
-      if (!set_owner_recv_mode(c_ctx->owner, env, active_val))
+      enif_mutex_lock(c_ctx->lock);
+      BOOLEAN mode_set = set_owner_recv_mode(c_ctx->owner, env, active_val);
+      enif_mutex_unlock(c_ctx->lock);
+      if (!mode_set)
         {
           res = ERROR_TUPLE_2(ATOM_BADARG);
           goto exit;
@@ -1230,15 +1251,14 @@ handle_connection_event_connected(QuicerConnCTX *c_ctx,
 {
   assert(QUIC_CONNECTION_EVENT_CONNECTED == Event->Type);
   assert(c_ctx->Connection);
-  ACCEPTOR *acc = c_ctx->owner;
-  assert(acc);
-  ErlNifPid *acc_pid = &(acc->Pid);
 
   // A monitor is automatically removed when it triggers or when the
   // resource is deallocated.
   enif_mutex_lock(c_ctx->lock);
   if ((!c_ctx->is_monitored)
-      && 0 == enif_monitor_process(NULL, c_ctx, acc_pid, &c_ctx->owner_mon))
+      && 0
+             == enif_monitor_process(
+                 NULL, c_ctx, &c_ctx->owner->Pid, &c_ctx->owner_mon))
     {
       c_ctx->is_monitored = TRUE;
     }
@@ -1273,7 +1293,7 @@ handle_connection_event_connected(QuicerConnCTX *c_ctx,
 
   // testing this, just unblock acceptor
   // should pick a 'acceptor' here?
-  if (!enif_send(NULL, acc_pid, NULL, report))
+  if (!send_to_conn_owner(c_ctx, report))
     {
       return QUIC_STATUS_UNREACHABLE;
     }
@@ -1304,7 +1324,7 @@ handle_connection_event_shutdown_initiated_by_transport(
                                               props_name,
                                               props_value,
                                               2);
-  enif_send(NULL, &(c_ctx->owner->Pid), NULL, report);
+  send_to_conn_owner(c_ctx, report);
   return QUIC_STATUS_SUCCESS;
 }
 
@@ -1320,7 +1340,7 @@ handle_connection_event_shutdown_initiated_by_peer(
       ATOM_SHUTDOWN,
       enif_make_resource(env, c_ctx),
       enif_make_uint64(env, Event->SHUTDOWN_INITIATED_BY_PEER.ErrorCode));
-  enif_send(NULL, &(c_ctx->owner->Pid), NULL, report);
+  send_to_conn_owner(c_ctx, report);
   return QUIC_STATUS_SUCCESS;
 }
 
@@ -1352,10 +1372,7 @@ handle_connection_event_shutdown_complete(QuicerConnCTX *c_ctx,
                                               props_value,
                                               3);
 
-  if (c_ctx->owner)
-    {
-      enif_send(NULL, &(c_ctx->owner->Pid), NULL, report);
-    }
+  send_to_conn_owner(c_ctx, report);
   //
   // Now inform the stream acceptors
   //
@@ -1384,7 +1401,7 @@ handle_connection_event_local_address_changed(QuicerConnCTX *c_ctx,
                    ATOM_LOCAL_ADDRESS_CHANGED,
                    enif_make_resource(env, c_ctx),
                    enif_make_string(env, addrStr.Address, ERL_NIF_LATIN1));
-  enif_send(NULL, &(c_ctx->owner->Pid), NULL, report);
+  send_to_conn_owner(c_ctx, report);
   return QUIC_STATUS_SUCCESS;
 }
 
@@ -1402,7 +1419,7 @@ handle_connection_event_peer_address_changed(QuicerConnCTX *c_ctx,
                    ATOM_PEER_ADDRESS_CHANGED,
                    enif_make_resource(env, c_ctx),
                    enif_make_string(env, addrStr.Address, ERL_NIF_LATIN1));
-  enif_send(NULL, &(c_ctx->owner->Pid), NULL, report);
+  send_to_conn_owner(c_ctx, report);
   return QUIC_STATUS_SUCCESS;
 }
 
@@ -1454,7 +1471,9 @@ handle_connection_event_peer_stream_started(QuicerConnCTX *c_ctx,
         }
       // We must copy here, otherwise it will become double free
       // for Stream and Connection
+      enif_mutex_lock(c_ctx->lock);
       CxPlatCopyMemory(acc, c_ctx->owner, sizeof(ACCEPTOR));
+      enif_mutex_unlock(c_ctx->lock);
 
       // We set it to passive and let new owner set it to active after handoff
       // but that will buffer more in msquic stack and hit control limit.
@@ -1507,7 +1526,9 @@ handle_connection_event_peer_stream_started(QuicerConnCTX *c_ctx,
               enif_mutex_unlock(s_ctx->lock);
               return selected_owner_unreachable(s_ctx);
             }
+          enif_mutex_lock(c_ctx->lock);
           CxPlatCopyMemory(acc, c_ctx->owner, sizeof(ACCEPTOR));
+          enif_mutex_unlock(c_ctx->lock);
           // this is our protocol
           acc->active = ACCEPTOR_RECV_MODE_PASSIVE;
           acc_pid = &(acc->Pid);
@@ -1522,7 +1543,8 @@ handle_connection_event_peer_stream_started(QuicerConnCTX *c_ctx,
         }
     }
 
-  int mon_res = enif_monitor_process(env, s_ctx, acc_pid, &(s_ctx->owner_mon));
+  int mon_res
+      = enif_monitor_process(NULL, s_ctx, acc_pid, &(s_ctx->owner_mon));
   CXPLAT_FRE_ASSERTMSG(mon_res >= 0, "stream down callback must be defined!");
   if (mon_res == 0)
     {
@@ -1560,7 +1582,8 @@ handle_connection_event_streams_available(QuicerConnCTX *c_ctx,
   assert(c_ctx->Connection);
   ErlNifEnv *env = c_ctx->env;
 
-  if (c_ctx->event_mask & QUICER_CONNECTION_EVENT_MASK_NO_STREAMS_AVAILABLE)
+  if (conn_event_enabled(c_ctx,
+                         QUICER_CONNECTION_EVENT_MASK_NO_STREAMS_AVAILABLE))
     {
       TP_CB_3(streams_available, (uintptr_t)c_ctx->Connection, 0);
       return QUIC_STATUS_SUCCESS;
@@ -1581,7 +1604,7 @@ handle_connection_event_streams_available(QuicerConnCTX *c_ctx,
                                               props_name,
                                               props_value,
                                               2);
-  enif_send(NULL, &(c_ctx->owner->Pid), NULL, report);
+  send_to_conn_owner(c_ctx, report);
   return QUIC_STATUS_SUCCESS;
 }
 
@@ -1599,7 +1622,7 @@ handle_connection_event_peer_needs_streams(
                                        ? ATOM_BIDI_STREAMS
                                        : ATOM_UNIDI_STREAMS);
 
-  enif_send(NULL, &(c_ctx->owner->Pid), NULL, report);
+  send_to_conn_owner(c_ctx, report);
   return QUIC_STATUS_SUCCESS;
 }
 
@@ -1663,7 +1686,7 @@ handle_connection_event_resumed(QuicerConnCTX *c_ctx,
 
   ERL_NIF_TERM report = make_event(
       env, ATOM_CONN_RESUMED, enif_make_resource(env, c_ctx), edata);
-  enif_send(NULL, &(c_ctx->owner->Pid), NULL, report);
+  send_to_conn_owner(c_ctx, report);
   return QUIC_STATUS_SUCCESS;
 }
 
@@ -1675,7 +1698,7 @@ handle_connection_event_resumption_ticket_received(
   ErlNifEnv *env = c_ctx->env;
   ERL_NIF_TERM report;
 
-  if (c_ctx->event_mask & QUICER_CONNECTION_EVENT_MASK_NST)
+  if (conn_event_enabled(c_ctx, QUICER_CONNECTION_EVENT_MASK_NST))
     {
       ERL_NIF_TERM ticket;
       unsigned char *ticket_buff = enif_make_new_binary(
@@ -1692,7 +1715,7 @@ handle_connection_event_resumption_ticket_received(
 
           report = make_event(
               env, ATOM_NST_RECEIVED, enif_make_resource(env, c_ctx), ticket);
-          enif_send(NULL, &(c_ctx->owner->Pid), NULL, report);
+          send_to_conn_owner(c_ctx, report);
         }
     }
   else // if QUICER_CONNECTION_EVENT_MASK_NST is unset in event_mask, we
@@ -1759,7 +1782,7 @@ handle_connection_event_peer_certificate_received(QuicerConnCTX *c_ctx,
           ConnHandle,
           enif_make_tuple2(env, DerCert, x509_ctx_to_cert_chain(env, chains)));
 
-      if (!enif_send(NULL, &c_ctx->owner->Pid, NULL, report))
+      if (!send_to_conn_owner(c_ctx, report))
         {
           // handshake should fail, thus NO Pending cert validation..
           return QUIC_STATUS_UNREACHABLE;

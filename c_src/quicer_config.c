@@ -1367,6 +1367,7 @@ get_stream_opt(ErlNifEnv *env,
     }
   else if (ATOM_QUIC_STREAM_OPTS_ACTIVE == optname)
     {
+      enif_mutex_lock(s_ctx->lock);
       switch (s_ctx->owner->active)
         {
         case ACCEPTOR_RECV_MODE_PASSIVE:
@@ -1382,6 +1383,7 @@ get_stream_opt(ErlNifEnv *env,
           res = SUCCESS(ATOM_TRUE);
           break;
         }
+      enif_mutex_unlock(s_ctx->lock);
       goto Exit;
     }
   else if (ATOM_QUIC_PARAM_STREAM_0RTT_LENGTH == optname)

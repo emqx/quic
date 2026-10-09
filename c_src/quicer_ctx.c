@@ -97,12 +97,13 @@ deinit_l_ctx(QuicerListenerCTX *l_ctx)
 void
 destroy_l_ctx(QuicerListenerCTX *l_ctx)
 {
-
+  enif_mutex_lock(l_ctx->lock);
   if (l_ctx->is_monitored)
     {
-      enif_demonitor_process(l_ctx->env, l_ctx, &l_ctx->owner_mon);
+      enif_demonitor_process(NULL, l_ctx, &l_ctx->owner_mon);
       l_ctx->is_monitored = FALSE;
     }
+  enif_mutex_unlock(l_ctx->lock);
   enif_release_resource(l_ctx);
 }
 
@@ -169,12 +170,13 @@ destroy_c_ctx(QuicerConnCTX *c_ctx)
 {
   // Since enif_release_resource is async call,
   // we should demon the owner now!
+  enif_mutex_lock(c_ctx->lock);
   if (c_ctx->is_monitored)
     {
-      enif_demonitor_process(c_ctx->env, c_ctx, &c_ctx->owner_mon);
+      enif_demonitor_process(NULL, c_ctx, &c_ctx->owner_mon);
       c_ctx->is_monitored = FALSE;
     }
-
+  enif_mutex_unlock(c_ctx->lock);
   enif_release_resource(c_ctx);
 }
 
@@ -263,6 +265,13 @@ stream_recv_chain_free(QuicerStreamCTX *s_ctx)
 void
 destroy_s_ctx(QuicerStreamCTX *s_ctx)
 {
+  enif_mutex_lock(s_ctx->lock);
+  if (s_ctx->is_monitored)
+    {
+      enif_demonitor_process(NULL, s_ctx, &s_ctx->owner_mon);
+      s_ctx->is_monitored = FALSE;
+    }
+  enif_mutex_unlock(s_ctx->lock);
   enif_free_env(s_ctx->imm_env);
   enif_release_resource(s_ctx);
 }

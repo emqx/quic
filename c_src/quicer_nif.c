@@ -902,7 +902,7 @@ void
 resource_listener_down_callback(__unused_parm__ ErlNifEnv *env,
                                 void *ctx,
                                 __unused_parm__ ErlNifPid *pid,
-                                __unused_parm__ ErlNifMonitor *mon)
+                                ErlNifMonitor *mon)
 {
   QuicerListenerCTX *l_ctx = (QuicerListenerCTX *)ctx;
   if (!get_listener_handle(l_ctx))
@@ -912,20 +912,24 @@ resource_listener_down_callback(__unused_parm__ ErlNifEnv *env,
   TP_CB_3(start, (uintptr_t)l_ctx->Listener, 0);
   // Hold lock for the race of ListenerClose and ListenerStop call
   enif_mutex_lock(l_ctx->lock);
-  if (!l_ctx->is_closed && !l_ctx->is_stopped && l_ctx->Listener)
+  if (l_ctx->is_monitored && !enif_compare_monitors(&l_ctx->owner_mon, mon))
     {
-      l_ctx->is_stopped = TRUE;
-      /*
-      // We only stop here, but not close it, because possible subsequent
-      // scenarios:
-      // a. Some pid could still start the stopped listener with nif
-      // handle.
-      // b. Some pid could still close the stopped listener with nif
-      // handle.
-      // c. We close it in resource_listener_dealloc_callback anyway when
-      // Listener term get GCed.
-      */
-      MsQuic->ListenerStop(l_ctx->Listener);
+      l_ctx->is_monitored = FALSE;
+      if (!l_ctx->is_closed && !l_ctx->is_stopped)
+        {
+          l_ctx->is_stopped = TRUE;
+          /*
+          // We only stop here, but not close it, because possible subsequent
+          // scenarios:
+          // a. Some pid could still start the stopped listener with nif
+          // handle.
+          // b. Some pid could still close the stopped listener with nif
+          // handle.
+          // c. We close it in resource_listener_dealloc_callback anyway when
+          // Listener term get GCed.
+          */
+          MsQuic->ListenerStop(l_ctx->Listener);
+        }
     }
   enif_mutex_unlock(l_ctx->lock);
   TP_CB_3(end, (uintptr_t)l_ctx->Listener, 0);
@@ -988,7 +992,7 @@ void
 resource_conn_down_callback(__unused_parm__ ErlNifEnv *env,
                             void *ctx,
                             ErlNifPid *DeadPid,
-                            __unused_parm__ ErlNifMonitor *mon)
+                            ErlNifMonitor *mon)
 {
   QuicerConnCTX *c_ctx = ctx;
   if (!get_conn_handle(c_ctx))
@@ -996,9 +1000,11 @@ resource_conn_down_callback(__unused_parm__ ErlNifEnv *env,
       return;
     }
   enif_mutex_lock(c_ctx->lock);
-  if (c_ctx && c_ctx->owner && DeadPid
+  if (c_ctx->is_monitored && c_ctx->owner && DeadPid
+      && !enif_compare_monitors(&c_ctx->owner_mon, mon)
       && !enif_compare_pids(&c_ctx->owner->Pid, DeadPid))
     {
+      c_ctx->is_monitored = FALSE;
       TP_CB_3(start, (uintptr_t)c_ctx->Connection, (uintptr_t)ctx);
       MsQuic->ConnectionShutdown(
           c_ctx->Connection, QUIC_CONNECTION_SHUTDOWN_FLAG_NONE, 0);
@@ -1028,7 +1034,7 @@ void
 resource_stream_down_callback(__unused_parm__ ErlNifEnv *env,
                               void *ctx,
                               ErlNifPid *DeadPid,
-                              __unused_parm__ ErlNifMonitor *mon)
+                              ErlNifMonitor *mon)
 {
   QUIC_STATUS status = QUIC_STATUS_SUCCESS;
   QuicerStreamCTX *s_ctx = ctx;
@@ -1037,9 +1043,11 @@ resource_stream_down_callback(__unused_parm__ ErlNifEnv *env,
       return;
     }
   enif_mutex_lock(s_ctx->lock);
-  if (s_ctx && s_ctx->owner && DeadPid
+  if (s_ctx->is_monitored && s_ctx->owner && DeadPid
+      && !enif_compare_monitors(&s_ctx->owner_mon, mon)
       && !enif_compare_pids(&s_ctx->owner->Pid, DeadPid))
     {
+      s_ctx->is_monitored = FALSE;
       TP_CB_3(start, (uintptr_t)s_ctx->Stream, 0);
       if (QUIC_FAILED(status = MsQuic->StreamShutdown(
                           s_ctx->Stream,

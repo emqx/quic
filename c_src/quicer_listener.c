@@ -188,8 +188,10 @@ ServerListenerCallback(__unused_parm__ HQUIC Listener,
                                   props_name,
                                   props_value,
                                   7);
+      c_ctx->is_closed = FALSE; // fully initialized before resource delivery
       if (!enif_send(NULL, &(c_ctx->owner->Pid), NULL, report))
         {
+          c_ctx->is_closed = TRUE; // still private: delivery failed
           Status = QUIC_STATUS_INTERNAL_ERROR;
 
           // We are going to reject the connection,
@@ -206,7 +208,6 @@ ServerListenerCallback(__unused_parm__ HQUIC Listener,
 
       CXPLAT_DBG_ASSERT(r_ctx);
 
-      c_ctx->is_closed = FALSE; // new connection
       //
       // A new connection is being attempted by a client. For the handshake to
       // proceed, the server must provide a configuration for QUIC to use. The

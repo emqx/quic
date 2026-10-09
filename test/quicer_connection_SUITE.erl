@@ -346,7 +346,8 @@ run_start_race(Funs) ->
         fun({Pid, Ref}) ->
             Result =
                 receive
-                    {start_result, Pid, R} -> R
+                    {start_result, Pid, R} -> R;
+                    {'DOWN', Ref, process, Pid, Reason} -> ct:fail({race_worker_failed, Reason})
                 after 5000 ->
                     ct:fail(start_timeout)
                 end,
@@ -537,6 +538,78 @@ tc_conn_basic(Config) ->
             ct:fail({run_error, Error})
     after 10000 ->
         ct:fail("timeout waiting for DOWN from run process")
+    end.
+
+tc_owner_handoff_during_start(Config) ->
+    Parent = self(),
+    Port = select_port(),
+    {Server, ServerRef} = spawn_monitor(fun() -> simple_conn_server(Parent, Config, Port) end),
+    receive
+        listener_ready -> ok
+    after 1000 -> ct:fail(listener_timeout)
+    end,
+    {ok, Conn} = quicer_nif:open_connection(maps:from_list(Config)),
+    {NextOwner, OwnerRef} = spawn_monitor(fun() -> handoff_owner_loop(Parent, Conn) end),
+    {ok, Conn} = quicer:async_connect("localhost", Port, [
+        {handle, Conn} | default_conn_opts(Config)
+    ]),
+    lists:foreach(
+        fun(_) ->
+            ok = quicer:controlling_process(Conn, NextOwner),
+            NextOwner ! hand_back,
+            receive
+                handed_back -> ok
+            after 1000 -> ct:fail(handoff_timeout)
+            end,
+            ?assertEqual({ok, Parent}, quicer:get_conn_owner(Conn))
+        end,
+        lists:seq(1, 100)
+    ),
+    NextOwner ! stop,
+    ensure_server_exit_normal(OwnerRef),
+    receive
+        {quic, connected, Conn, _} -> ok
+    after 5000 -> ct:fail(connect_timeout)
+    end,
+    {ok, Stream} = quicer:start_stream(Conn, [{active, false}]),
+    Modes = [false, true, once, 1, 2],
+    [ok, ok] = run_start_race([
+        fun() ->
+            lists:foreach(
+                fun(_) ->
+                    lists:foreach(fun(Mode) -> ok = quicer:setopt(Stream, active, Mode) end, Modes)
+                end,
+                lists:seq(1, 100)
+            )
+        end,
+        fun() ->
+            lists:foreach(
+                fun(_) ->
+                    {ok, Mode} = quicer:getopt(Stream, active),
+                    %% Numeric active settings accumulate: 1 followed by 2 is 3.
+                    ?assert(lists:member(Mode, [3 | Modes]))
+                end,
+                lists:seq(1, 1000)
+            )
+        end
+    ]),
+    ok = quicer:close_connection(Conn),
+    wait_conn_closed(Stream, 1000),
+    Server ! done,
+    ensure_server_exit_normal(ServerRef).
+
+handoff_owner_loop(Parent, Conn) ->
+    receive
+        hand_back ->
+            ok = quicer:controlling_process(Conn, Parent),
+            Parent ! handed_back,
+            handoff_owner_loop(Parent, Conn);
+        {quic, _, Conn, _} = Event ->
+            Parent ! Event,
+            handoff_owner_loop(Parent, Conn);
+        stop ->
+            ok
+    after 10000 -> ct:fail(owner_timeout)
     end.
 
 tc_listener_close_races(Config) ->
