@@ -133,7 +133,10 @@ typedef struct QuicerConnCTX
   ErlNifMonitor owner_mon;
   ErlNifEnv *env;
   ErlNifMutex *lock;
+  // Pointer publication/detachment uses lock. Only serialized connection
+  // callbacks read TLS contents (written by the same native worker).
   QUIC_TLS_SECRETS *TlsSecrets;
+  // Callback-private until final native release; no NIF reads this buffer.
   QUIC_BUFFER *ResumptionTicket;
   // TRUE before start and after setup failure/shutdown. This alone does not
   // distinguish an unstarted handle from one that must never be restarted.
@@ -261,6 +264,9 @@ BOOLEAN get_reg_handle(QuicerRegistrationCTX *r_ctx);
 
 void put_config_handle(QuicerConfigCTX *config_ctx);
 BOOLEAN get_config_handle(QuicerConfigCTX *config_ctx);
+// Caller retains the connection (directly or through a stream). Returns a
+// separate configuration reference, or NULL before configuration is ready.
+QuicerConfigCTX *get_conn_config(QuicerConnCTX *c_ctx);
 
 void cache_stream_id(QuicerStreamCTX *s_ctx);
 

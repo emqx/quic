@@ -539,6 +539,69 @@ tc_conn_basic(Config) ->
         ct:fail("timeout waiting for DOWN from run process")
     end.
 
+tc_config_during_start(Config) ->
+    Parent = self(),
+    Port = select_port(),
+    {Server, ServerRef} = spawn_monitor(fun() -> simple_conn_server(Parent, Config, Port) end),
+    receive
+        listener_ready -> ok
+    after 1000 -> ct:fail(listener_timeout)
+    end,
+    {ok, Conn} = quicer_nif:open_connection(maps:from_list(Config)),
+    {ok, Stream} = quicer:start_stream(Conn, [{active, false}]),
+    lists:foreach(
+        fun(Handle) ->
+            ?assertEqual({error, not_found}, quicer:getopt(Handle, settings, quic_configuration)),
+            ?assertEqual(
+                {error, not_found}, quicer:setopt(Handle, settings, #{}, quic_configuration)
+            )
+        end,
+        [Conn, Stream]
+    ),
+    ?assertEqual({error, invalid_state}, quicer:async_handshake(Conn)),
+    Readers = [
+        spawn_monitor(fun() ->
+            Parent ! {reader_ready, self()},
+            lists:foreach(
+                fun(_) ->
+                    case quicer:getopt(Handle, settings, quic_configuration) of
+                        {error, not_found} -> ok;
+                        {ok, _} -> ok
+                    end,
+                    ok = quicer:setopt(Conn, custom_verify, false),
+                    ?assertEqual({ok, false}, quicer:getopt(Conn, custom_verify))
+                end,
+                lists:seq(1, 1000)
+            )
+        end)
+     || Handle <- [Conn, Stream]
+    ],
+    lists:foreach(
+        fun({Pid, _}) ->
+            receive
+                {reader_ready, Pid} -> ok
+            after 1000 -> ct:fail(reader_timeout)
+            end
+        end,
+        Readers
+    ),
+    KeyLog = filename:join(?config(priv_dir, Config), "s10-keys.log"),
+    {ok, Conn} = quicer:connect(
+        "localhost",
+        Port,
+        [{handle, Conn}, {sslkeylogfile, KeyLog} | default_conn_opts(Config)],
+        5000
+    ),
+    lists:foreach(fun({_, Ref}) -> ensure_server_exit_normal(Ref) end, Readers),
+    {ok, Settings} = quicer:getopt(Conn, settings, quic_configuration),
+    ?assertEqual({ok, Settings}, quicer:getopt(Stream, settings, quic_configuration)),
+    ok = quicer:close_connection(Conn),
+    Server ! done,
+    ensure_server_exit_normal(ServerRef),
+    wait_conn_closed(Stream, 1000),
+    {ok, KeyLogContents} = file:read_file(KeyLog),
+    ?assertMatch({_, _}, binary:match(KeyLogContents, <<"CLIENT_TRAFFIC_SECRET_0">>)).
+
 tc_peercert_during_handshake(Config) ->
     Parent = self(),
     Port = select_port(),

@@ -473,6 +473,19 @@ get_config_handle(QuicerConfigCTX *config_ctx)
   return CxPlatRefIncrementNonZero(&config_ctx->ref_count, 1);
 }
 
+QuicerConfigCTX *
+get_conn_config(QuicerConnCTX *c_ctx)
+{
+  enif_mutex_lock(c_ctx->lock);
+  QuicerConfigCTX *config = c_ctx->config_ctx;
+  if (!config || !config->Configuration || !get_config_handle(config))
+    {
+      config = NULL;
+    }
+  enif_mutex_unlock(c_ctx->lock);
+  return config;
+}
+
 void
 cache_stream_id(QuicerStreamCTX *s_ctx)
 {

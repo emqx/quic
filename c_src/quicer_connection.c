@@ -269,14 +269,23 @@ dump_sslkeylogfile(_In_z_ const char *FileName,
 static void
 safe_dump_conn_tls_secrets(QuicerConnCTX *c_ctx)
 {
-
-  if (NULL != c_ctx && NULL != c_ctx->TlsSecrets
-      && NULL != c_ctx->ssl_keylogfile)
+  // Only called by serialized connection callbacks: MsQuic's writes to the
+  // TLS buffer cannot overlap this copy. The mutex protects pointer
+  // publication.
+  char *filename = NULL;
+  QUIC_TLS_SECRETS secrets;
+  enif_mutex_lock(c_ctx->lock);
+  if (c_ctx->TlsSecrets && c_ctx->ssl_keylogfile)
     {
-      dump_sslkeylogfile(c_ctx->ssl_keylogfile, *(c_ctx->TlsSecrets));
-      // @NOTE: only free ssl_keylogfile not TlsSecrets
-      CXPLAT_FREE(c_ctx->ssl_keylogfile, QUICER_TRACE);
+      secrets = *c_ctx->TlsSecrets;
+      filename = c_ctx->ssl_keylogfile;
       c_ctx->ssl_keylogfile = NULL;
+    }
+  enif_mutex_unlock(c_ctx->lock);
+  if (filename)
+    {
+      dump_sslkeylogfile(filename, secrets);
+      CXPLAT_FREE(filename, QUICER_TRACE);
     }
 }
 
@@ -421,8 +430,8 @@ _IRQL_requires_max_(DISPATCH_LEVEL)
 
   if (is_destroy)
     {
-      enif_mutex_lock(c_ctx->lock);
       safe_dump_conn_tls_secrets(c_ctx);
+      enif_mutex_lock(c_ctx->lock);
       c_ctx->is_closed = TRUE; // client shutdown completed
       c_ctx->is_startable = FALSE;
       c_ctx->is_shutdown_complete = TRUE;
@@ -539,8 +548,8 @@ ServerConnectionCallback(HQUIC Connection,
 
   if (is_destroy)
     {
-      enif_mutex_lock(c_ctx->lock);
       safe_dump_conn_tls_secrets(c_ctx);
+      enif_mutex_lock(c_ctx->lock);
       c_ctx->is_closed = TRUE;
       c_ctx->is_shutdown_complete = TRUE;
       enif_mutex_unlock(c_ctx->lock);
@@ -852,6 +861,10 @@ async_connect3(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
         }
     }
   c_ctx->is_closed = FALSE; // connection opened.
+  // SetParam may wait for the connection worker, whose callbacks take this
+  // mutex. The call pin keeps native/configuration state alive while unlocked.
+  enif_mutex_unlock(c_ctx->lock);
+  is_locked = FALSE;
 
   // optional set sslkeylogfile
   parse_sslkeylogfile_option(env, eoptions, c_ctx);
@@ -869,6 +882,13 @@ async_connect3(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
       goto Error;
     }
 
+  enif_mutex_lock(c_ctx->lock);
+  is_locked = TRUE;
+  if (c_ctx->is_shutdown_complete)
+    {
+      res = ERROR_TUPLE_2(ATOM_CLOSED);
+      goto Exit;
+    }
   if (!IS_SAME_TERM(ATOM_OK,
                     (res = parse_conn_event_mask(env, eoptions, c_ctx))))
     {
@@ -1124,13 +1144,14 @@ get_conn_rid1(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
 QUIC_STATUS
 continue_connection_handshake(QuicerConnCTX *c_ctx)
 {
-  QUIC_STATUS Status = QUIC_STATUS_SUCCESS;
-
-  CXPLAT_FRE_ASSERT(c_ctx);
-  CXPLAT_FRE_ASSERT(c_ctx->Connection);
-
-  Status = MsQuic->ConnectionSetConfiguration(
-      c_ctx->Connection, c_ctx->config_ctx->Configuration);
+  QuicerConfigCTX *config = get_conn_config(c_ctx);
+  if (!config)
+    {
+      return QUIC_STATUS_INVALID_STATE;
+    }
+  QUIC_STATUS Status = MsQuic->ConnectionSetConfiguration(
+      c_ctx->Connection, config->Configuration);
+  put_config_handle(config);
   return Status;
 }
 
@@ -1722,10 +1743,11 @@ handle_connection_event_peer_certificate_received(QuicerConnCTX *c_ctx,
   enif_mutex_lock(c_ctx->lock);
   X509 *old_cert = c_ctx->peer_cert;
   c_ctx->peer_cert = new_cert;
+  BOOLEAN custom_verify = c_ctx->custom_verify;
   enif_mutex_unlock(c_ctx->lock);
   X509_free(old_cert);
 
-  if (c_ctx->custom_verify)
+  if (custom_verify)
     {
       ErlNifEnv *env = c_ctx->env;
       ERL_NIF_TERM ConnHandle = enif_make_resource(env, c_ctx);
