@@ -300,6 +300,7 @@ async_start_stream2(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
     }
 
   QuicerStreamCTX *s_ctx = init_s_ctx();
+  BOOLEAN has_call_ref = FALSE;
 
   if (!s_ctx)
     {
@@ -332,6 +333,14 @@ async_start_stream2(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
       goto ErrorExit;
     }
 
+  s_ctx->eHandle = enif_make_resource(s_ctx->imm_env, s_ctx);
+  has_call_ref = get_stream_handle(s_ctx);
+  CXPLAT_FRE_ASSERT(has_call_ref);
+  s_ctx->is_monitored = 0
+                        == enif_monitor_process(
+                            env, s_ctx, &s_ctx->owner->Pid, &s_ctx->owner_mon);
+  CXPLAT_FRE_ASSERT(s_ctx->is_monitored);
+
   Status = MsQuic->StreamOpen(c_ctx->Connection,
                               open_flag,
                               ClientStreamCallback,
@@ -344,7 +353,6 @@ async_start_stream2(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
       goto ErrorExit;
     }
   // Now we have Stream handle
-  s_ctx->eHandle = enif_make_resource(s_ctx->imm_env, s_ctx);
   res = enif_make_copy(env, s_ctx->eHandle);
 
   //
@@ -352,38 +360,31 @@ async_start_stream2(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
   // the stream being started until data is sent on the stream.
   //
   //
-  // We need to take a refcnt to avoid handle get closed as the StreamStart
-  // may trigger callback in another thread.
-  if (!LOCAL_REFCNT(get_stream_handle(s_ctx)))
-    {
-      res = ERROR_TUPLE_2(ATOM_CLOSED);
-      goto ErrorExit;
-    }
+  // The construction reference spans all callback-visible setup.
   HQUIC Stream = s_ctx->Stream;
   Status = MsQuic->StreamStart(Stream, start_flag);
   cache_stream_id(s_ctx);
-  LOCAL_REFCNT(put_stream_handle(s_ctx));
 
   if (QUIC_FAILED(Status))
     {
-      // revert the enif_make_resource...
-      enif_release_resource(s_ctx);
       res = ERROR_TUPLE_3(ATOM_STREAM_START_ERROR, ATOM_STATUS(Status));
       goto ErrorExit;
     }
 
-  int mon_res = enif_monitor_process(
-      env, s_ctx, &s_ctx->owner->Pid, &s_ctx->owner_mon);
-  CXPLAT_FRE_ASSERT(mon_res == 0);
   // NOTE: Set is_closed to FALSE (s_ctx->is_closed = FALSE;)
   // must be done in the worker callback (for
   // QUICER_STREAM_EVENT_MASK_START_COMPLETE) to avoid race cond.
+  LOCAL_REFCNT(put_stream_handle(s_ctx));
   return SUCCESS(res);
 
 ErrorExit:
   s_ctx->is_closed = TRUE;
   // destruct as no return to the NIF caller
   DESTRUCT_REFCNT(put_stream_handle(s_ctx));
+  if (has_call_ref)
+    {
+      put_stream_handle(s_ctx);
+    }
   return res;
 }
 
@@ -493,6 +494,7 @@ csend4(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
 
   // Allocate s_ctx
   QuicerStreamCTX *s_ctx = init_s_ctx();
+  BOOLEAN has_call_ref = FALSE;
   if (!s_ctx)
     {
       put_conn_handle(c_ctx);
@@ -559,6 +561,14 @@ csend4(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
 
   ErlNifBinary *bin = &send_ctx->bin;
 
+  s_ctx->eHandle = enif_make_resource(s_ctx->imm_env, s_ctx);
+  has_call_ref = get_stream_handle(s_ctx);
+  CXPLAT_FRE_ASSERT(has_call_ref);
+  s_ctx->is_monitored = 0
+                        == enif_monitor_process(
+                            env, s_ctx, &s_ctx->owner->Pid, &s_ctx->owner_mon);
+  CXPLAT_FRE_ASSERT(s_ctx->is_monitored);
+
   // Open stream
   if (QUIC_FAILED(Status = MsQuic->StreamOpen(c_ctx->Connection,
                                               open_flag,
@@ -572,7 +582,6 @@ csend4(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
       goto ErrorExit;
     }
   // Now we have Stream handle
-  s_ctx->eHandle = enif_make_resource(s_ctx->imm_env, s_ctx);
 
   ebin = enif_make_copy(send_ctx->env, ebin);
 
@@ -615,12 +624,17 @@ csend4(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
     }
 
   enif_mutex_unlock(s_ctx->lock);
+  put_stream_handle(s_ctx);
   return res;
 
 ErrorExit:
   destroy_send_ctx(send_ctx);
   s_ctx->is_closed = TRUE;
   DESTRUCT_REFCNT(put_stream_handle(s_ctx));
+  if (has_call_ref)
+    {
+      put_stream_handle(s_ctx);
+    }
   return res;
 }
 

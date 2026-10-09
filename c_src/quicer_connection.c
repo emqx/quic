@@ -560,7 +560,8 @@ open_connectionX(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
   ERL_NIF_TERM eHandle;
   ERL_NIF_TERM res = ERROR_TUPLE_2(ATOM_ERROR_INTERNAL_ERROR);
   QuicerRegistrationCTX *r_ctx = NULL;
-  ERL_NIF_TERM options = argv[0];
+  ERL_NIF_TERM options = argc == 1 ? argv[0] : enif_make_new_map(env);
+  BOOLEAN has_call_ref = FALSE;
 
   if (argc == 1)
     {
@@ -617,6 +618,8 @@ open_connectionX(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
       goto exit;
     }
 
+  has_call_ref = get_conn_handle(c_ctx);
+  CXPLAT_FRE_ASSERT(has_call_ref);
   Status = MsQuic->ConnectionOpen(r_ctx->Registration,
                                   ClientConnectionCallback,
                                   c_ctx,
@@ -635,11 +638,37 @@ open_connectionX(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
       goto exit;
     }
 
-  eHandle = enif_make_resource(env, c_ctx);
-  return SUCCESS(eHandle);
+  enif_mutex_lock(c_ctx->lock);
+  if (c_ctx->is_shutdown_complete)
+    {
+      res = ERROR_TUPLE_2(ATOM_CLOSED);
+    }
+  else
+    {
+      eHandle = enif_make_resource(env, c_ctx);
+      res = SUCCESS(eHandle);
+    }
+  enif_mutex_unlock(c_ctx->lock);
+  put_conn_handle(c_ctx);
+  return res;
 
 exit:
-  put_conn_handle(c_ctx);
+  if (c_ctx->Connection)
+    {
+      enif_mutex_lock(c_ctx->lock);
+      c_ctx->is_startable = FALSE;
+      enif_mutex_unlock(c_ctx->lock);
+      MsQuic->ConnectionShutdown(
+          c_ctx->Connection, QUIC_CONNECTION_SHUTDOWN_FLAG_SILENT, 0);
+    }
+  else
+    {
+      put_conn_handle(c_ctx);
+    }
+  if (has_call_ref)
+    {
+      put_conn_handle(c_ctx);
+    }
   return res;
 }
 

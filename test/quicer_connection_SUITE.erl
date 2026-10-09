@@ -356,6 +356,69 @@ run_start_race(Funs) ->
         Workers
     ).
 
+tc_stream_construction_shutdown(_Config) ->
+    {ok, Reg} = quicer:new_registration("stream-construction", quic_execution_profile_low_latency),
+    lists:foreach(
+        fun(Kind) ->
+            lists:foreach(
+                fun(_) ->
+                    {ok, Conn} = quicer_nif:open_connection(#{quic_registration => Reg}),
+                    [Result, ok] = run_start_race([
+                        fun() ->
+                            case Kind of
+                                start -> quicer:start_stream(Conn, [{active, false}]);
+                                send -> quicer:async_csend(Conn, <<"test">>, [{active, false}], 0)
+                            end
+                        end,
+                        fun() -> quicer:async_shutdown_connection(Conn, 0, 0) end
+                    ]),
+                    case Result of
+                        {ok, Stream} ->
+                            wait_conn_closed(Stream, 1000);
+                        {error, closed} ->
+                            ok;
+                        {error, Reason, _} ->
+                            ?assert(
+                                lists:member(Reason, [
+                                    stm_open_error, stm_start_error, stm_send_error
+                                ])
+                            )
+                    end,
+                    wait_conn_closed(Conn, 1000)
+                end,
+                lists:seq(1, 20)
+            )
+        end,
+        [start, send]
+    ),
+    ?retry(10, 100, ?assertEqual(0, quicer:count_reg_conns(Reg))),
+    ?retry(10, 100, ?assertEqual(1, quicer:get_registration_refcnt(Reg))),
+    ok = quicer:close_registration(Reg).
+
+tc_open_registration_shutdown(_Config) ->
+    lists:foreach(
+        fun(_) ->
+            {ok, Reg} = quicer:new_registration(
+                "open-shutdown", quic_execution_profile_low_latency
+            ),
+            [Result, ok] = run_start_race([
+                fun() -> quicer_nif:open_connection(#{quic_registration => Reg}) end,
+                fun() -> quicer:shutdown_registration(Reg) end
+            ]),
+            case Result of
+                {ok, Conn} ->
+                    quicer:async_shutdown_connection(Conn, 0, 0),
+                    wait_conn_closed(Conn, 1000);
+                {error, Reason} ->
+                    ?assert(lists:member(Reason, [closed, invalid_state, aborted]))
+            end,
+            ?retry(10, 100, ?assertEqual(0, quicer:count_reg_conns(Reg))),
+            ?retry(10, 100, ?assertEqual(1, quicer:get_registration_refcnt(Reg))),
+            ok = quicer:close_registration(Reg)
+        end,
+        lists:seq(1, 20)
+    ).
+
 wait_conn_closed(_Conn, 0) ->
     ct:fail(connection_not_closed);
 wait_conn_closed(Conn, Attempts) ->
