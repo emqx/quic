@@ -419,6 +419,38 @@ tc_open_registration_shutdown(_Config) ->
         lists:seq(1, 20)
     ).
 
+tc_conn_enumeration_ready(_Config) ->
+    {ok, Reg} = quicer:new_registration("enumeration", quic_execution_profile_low_latency),
+    {Pid, Ref} = spawn_monitor(fun() ->
+        lists:foreach(
+            fun(_) ->
+                {ok, Conn} = quicer_nif:open_connection(#{quic_registration => Reg}),
+                quicer:close_connection(Conn),
+                wait_conn_closed(Conn, 1000)
+            end,
+            lists:seq(1, 100)
+        )
+    end),
+    check_enumerated_owners(Reg, Pid, Ref),
+    ?retry(10, 100, ?assertEqual(0, quicer:count_reg_conns(Reg))),
+    ?retry(10, 100, ?assertEqual(1, quicer:get_registration_refcnt(Reg))),
+    ok = quicer:close_registration(Reg).
+
+check_enumerated_owners(Reg, Pid, Ref) ->
+    receive
+        {'DOWN', Ref, process, Pid, normal} -> ok;
+        {'DOWN', Ref, process, Pid, Reason} -> ct:fail({construction_failed, Reason})
+    after 0 ->
+        lists:foreach(
+            fun(Conn) ->
+                ?assertEqual({ok, Pid}, quicer:get_conn_owner(Conn))
+            end,
+            quicer:get_connections(Reg)
+        ),
+        timer:sleep(1),
+        check_enumerated_owners(Reg, Pid, Ref)
+    end.
+
 wait_conn_closed(_Conn, 0) ->
     ct:fail(connection_not_closed);
 wait_conn_closed(Conn, Attempts) ->

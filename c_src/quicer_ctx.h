@@ -54,9 +54,9 @@ limitations under the License.
   do                                                                          \
     {                                                                         \
       enif_mutex_lock(RCTX->lock);                                            \
+      CXPLAT_DBG_ASSERT(CTX->r_ctx == RCTX);                                  \
       CxPlatListInsertTail(&RCTX->LISTNAME, &CTX->RegistrationLink);          \
       enif_mutex_unlock(RCTX->lock);                                          \
-      CTX->r_ctx = RCTX;                                                      \
     }                                                                         \
   while (0)
 

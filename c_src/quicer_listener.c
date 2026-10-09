@@ -69,7 +69,9 @@ ServerListenerCallback(__unused_parm__ HQUIC Listener,
         }
 
       // assign r_ctx of c_ctx
-      CONN_LINK_REGISTRATION(c_ctx, l_ctx->r_ctx);
+      // Native acceptance owns this parent reference, but enumeration must
+      // not expose the connection until all rejection paths have passed.
+      c_ctx->r_ctx = r_ctx;
 
       ErlNifEnv *env = c_ctx->env;
 
@@ -227,6 +229,7 @@ ServerListenerCallback(__unused_parm__ HQUIC Listener,
             }
         }
 
+      CONN_LINK_REGISTRATION(c_ctx, r_ctx);
       enif_clear_env(env);
       break;
 

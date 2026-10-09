@@ -304,7 +304,8 @@ assign_registration(ErlNifEnv *env,
     {
       return FALSE;
     }
-  CONN_LINK_REGISTRATION(c_ctx, r_ctx);
+  // Retain the parent privately until setup is ready for enumeration.
+  c_ctx->r_ctx = r_ctx;
   return TRUE;
 }
 //
@@ -608,7 +609,7 @@ open_connectionX(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
 
   c_ctx->is_startable = TRUE;
   // Transfer the acquired registration reference to the connection.
-  CONN_LINK_REGISTRATION(c_ctx, r_ctx);
+  c_ctx->r_ctx = r_ctx;
 
   enif_mutex_lock(r_ctx->lock);
   if (!r_ctx->Registration)
@@ -645,6 +646,7 @@ open_connectionX(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
     }
   else
     {
+      CONN_LINK_REGISTRATION(c_ctx, r_ctx);
       eHandle = enif_make_resource(env, c_ctx);
       res = SUCCESS(eHandle);
     }
@@ -906,6 +908,10 @@ async_connect3(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
       goto Error;
     }
 
+  if (!is_reuse_handle)
+    {
+      CONN_LINK_REGISTRATION(c_ctx, r_ctx);
+    }
   eHandle = enif_make_resource(env, c_ctx);
   res = SUCCESS(eHandle);
   goto Exit;
