@@ -97,8 +97,9 @@ ServerListenerCallback(__unused_parm__ HQUIC Listener,
 
           // @NOTE: we don't hold the lock of c_ctx since it is new conn.
           put_conn_handle(c_ctx);
-          CXPLAT_FRE_ASSERTMSG(r_ctx->ref_count > 0,
-                               "Listener should still own the r_ctx");
+          CXPLAT_FRE_ASSERTMSG(
+              __atomic_load_n(&r_ctx->ref_count, __ATOMIC_RELAXED) > 0,
+              "Listener should still own the r_ctx");
           goto Error;
         }
       TP_CB_3(acceptor_hit, (uintptr_t)c_ctx->Connection, 0);

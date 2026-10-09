@@ -753,8 +753,6 @@ recv2(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
       return ERROR_TUPLE_2(ATOM_BADARG);
     }
 
-  TP_NIF_3(start, (uintptr_t)s_ctx->Stream, size_req);
-
   // Hold a handle ref: chain buffers point into msquic recv chunks that
   // are freed by StreamClose.
   if (!LOCAL_REFCNT(get_stream_handle(s_ctx)))
@@ -764,6 +762,7 @@ recv2(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
 
   enif_mutex_lock(s_ctx->lock);
 
+  TP_NIF_3(start, (uintptr_t)s_ctx->Stream, size_req);
   if (ACCEPTOR_RECV_MODE_PASSIVE != s_ctx->owner->active)
     {
       res = ERROR_TUPLE_2(ATOM_EINVAL);
@@ -1299,7 +1298,13 @@ get_stream_rid1(ErlNifEnv *env, int args, const ERL_NIF_TERM argv[])
       return ERROR_TUPLE_2(ATOM_BADARG);
     }
 
-  return SUCCESS(enif_make_ulong(env, (unsigned long)s_ctx->Stream));
+  unsigned long rid = 0;
+  if (get_stream_handle(s_ctx))
+    {
+      rid = (unsigned long)s_ctx->Stream;
+      put_stream_handle(s_ctx);
+    }
+  return SUCCESS(enif_make_ulong(env, rid));
 }
 
 // Deliver all pinned chain data to the owner as one active-mode data

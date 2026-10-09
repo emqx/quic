@@ -72,7 +72,9 @@ registration(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
         }
       r_ctx->is_closed = FALSE;
       // Now it is safe for others to use
-      CxPlatRefInitialize(&r_ctx->ref_count);
+      // The global context is already addressable by atomic reference readers.
+      // Unlike a private allocation, publishing it requires an atomic store.
+      __atomic_store_n(&r_ctx->ref_count, 1, __ATOMIC_RELEASE);
     }
   else
     {
@@ -310,7 +312,7 @@ get_registration_refcnt(ErlNifEnv *env,
     {
       return ERROR_TUPLE_2(ATOM_CLOSED);
     }
-  CXPLAT_REF_COUNT cnt = r_ctx->ref_count;
+  CXPLAT_REF_COUNT cnt = __atomic_load_n(&r_ctx->ref_count, __ATOMIC_RELAXED);
   put_reg_handle(r_ctx);
   return enif_make_int64(env, cnt - 1);
 }

@@ -862,7 +862,6 @@ async_connect3(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
         }
       else
         {
-          assert(c_ctx->is_closed);
           res = parse_conn_resume_ticket(env, eoptions, c_ctx);
           // we could only lock it after resume ticket is set
           enif_mutex_lock(c_ctx->lock);
@@ -1034,12 +1033,6 @@ shutdown_connection3(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
       return ERROR_TUPLE_2(ATOM_BADARG);
     }
 
-  if (!c_ctx->Connection)
-    {
-      // already closed
-      return ERROR_TUPLE_2(ATOM_CLOSED);
-    }
-
   if (!enif_get_uint(env, argv[1], &flags))
     {
       return ERROR_TUPLE_2(ATOM_BADARG);
@@ -1156,7 +1149,16 @@ get_conn_rid1(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
       return ERROR_TUPLE_2(ATOM_BADARG);
     }
 
-  return SUCCESS(enif_make_ulong(env, (unsigned long)c_ctx->Connection));
+  // Preserve the diagnostic API's zero identity after native release, without
+  // racing the finalizer's handle clearing. No native pointer is read
+  // unpinned.
+  unsigned long rid = 0;
+  if (get_conn_handle(c_ctx))
+    {
+      rid = (unsigned long)c_ctx->Connection;
+      put_conn_handle(c_ctx);
+    }
+  return SUCCESS(enif_make_ulong(env, rid));
 }
 
 QUIC_STATUS
@@ -1191,12 +1193,12 @@ async_handshake_X(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
       return ERROR_TUPLE_2(ATOM_BADARG);
     }
 
-  TP_NIF_3(start, (uintptr_t)c_ctx->Connection, 0);
-
   if (!get_conn_handle(c_ctx))
     {
       return ERROR_TUPLE_2(ATOM_CLOSED);
     }
+
+  TP_NIF_3(start, (uintptr_t)c_ctx->Connection, 0);
 
   if (argc > 1)
     {

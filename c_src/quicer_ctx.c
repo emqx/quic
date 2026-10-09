@@ -403,13 +403,13 @@ put_listener_handle(QuicerListenerCTX *l_ctx)
       CXPLAT_DBG_ASSERT(l_ctx->is_closed);
       QuicerRegistrationCTX *r_ctx = l_ctx->r_ctx;
       HQUIC Listener = l_ctx->Listener;
-      l_ctx->Listener = NULL;
-      CXPLAT_DBG_ASSERT(l_ctx->is_closed);
-      l_ctx->is_closed = TRUE;
-      l_ctx->r_ctx = NULL;
 
-      // Close listener handle
+      // Listener callbacks do not own wrapper references. Keep their native
+      // handle, parent and configuration intact until ListenerClose drains
+      // callbacks. Clearing them before this wait races an in-flight accept.
       MsQuic->ListenerClose(Listener);
+      l_ctx->Listener = NULL;
+      l_ctx->r_ctx = NULL;
 
       // Deref config_ctx as it has shared ownership.
       if (l_ctx->config_ctx)

@@ -540,6 +540,43 @@ tc_conn_basic(Config) ->
         ct:fail("timeout waiting for DOWN from run process")
     end.
 
+tc_native_identity_during_close(Config) ->
+    {ok, Conn} = quicer_nif:open_connection(maps:from_list(Config)),
+    {ok, Stream} = quicer:start_stream(Conn, [{active, false}]),
+    {ok, ConnId} = quicer:get_conn_rid(Conn),
+    {ok, StreamId} = quicer:get_stream_rid(Stream),
+    ?assert(ConnId =/= 0 andalso StreamId =/= 0),
+    Read = fun() ->
+        lists:foreach(
+            fun(_) ->
+                {ok, CId} = quicer:get_conn_rid(Conn),
+                {ok, SId} = quicer:get_stream_rid(Stream),
+                ?assert(lists:member(CId, [0, ConnId])),
+                ?assert(lists:member(SId, [0, StreamId])),
+                ?assert(
+                    lists:member(
+                        quicer:async_handshake(Conn),
+                        [{error, invalid_state}, {error, closed}]
+                    )
+                )
+            end,
+            lists:seq(1, 1000)
+        )
+    end,
+    ?assertEqual(
+        [ok, ok, ok],
+        run_start_race([
+            Read,
+            Read,
+            fun() -> quicer:async_shutdown_connection(Conn, 0, 0) end
+        ])
+    ),
+    wait_conn_closed(Stream, 1000),
+    wait_conn_closed(Conn, 1000),
+    ?assertEqual({ok, 0}, quicer:get_stream_rid(Stream)),
+    ?assertEqual({ok, 0}, quicer:get_conn_rid(Conn)),
+    ?assertEqual({error, closed}, quicer:async_shutdown_connection(Conn, 0, 0)).
+
 tc_copy_stream_handle_closed(Config) ->
     {ok, Conn} = quicer_nif:open_connection(maps:from_list(Config)),
     {ok, Stream} = quicer:start_stream(Conn, [{active, false}]),

@@ -1409,10 +1409,12 @@ closeLib(__unused_parm__ ErlNifEnv *env,
                                    "Global Registration closed before MsQuic");
             }
           // @FIXME: This is unsafe, but we have no choice for now
-          while (G_r_ctx.ref_count != 2)
+          CXPLAT_REF_COUNT refs;
+          while ((refs = __atomic_load_n(&G_r_ctx.ref_count, __ATOMIC_RELAXED))
+                 != 2)
             {
               printf("closelib wait for global reg cnt to be 2 but now: %ld\n",
-                     (long)G_r_ctx.ref_count);
+                     (long)refs);
               sleep(1);
             }
           G_r_ctx.is_closed = TRUE;
