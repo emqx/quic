@@ -1096,6 +1096,12 @@ handle_stream_event_start_complete(QuicerStreamCTX *s_ctx,
   TP_CB_3(peer_start_complete, (uintptr_t)s_ctx->Stream, 0);
   assert(env);
   assert(QUIC_STREAM_EVENT_START_COMPLETE == Event->Type);
+  // The callback already holds the mutex. Cache independently of event
+  // subscription, without a nested lock or a native GetParam call.
+  if (QUIC_SUCCEEDED(Event->START_COMPLETE.Status))
+    {
+      s_ctx->StreamID = Event->START_COMPLETE.ID;
+    }
   // Only for Local initiated stream
   if (s_ctx->event_mask & QUICER_STREAM_EVENT_MASK_START_COMPLETE)
     {
@@ -1105,7 +1111,6 @@ handle_stream_event_start_complete(QuicerStreamCTX *s_ctx,
           = { atom_status(env, Event->START_COMPLETE.Status),
               enif_make_uint64(env, Event->START_COMPLETE.ID),
               ATOM_BOOLEAN(Event->START_COMPLETE.PeerAccepted) };
-      cache_stream_id(s_ctx);
       report = make_event_with_props(env,
                                      ATOM_START_COMPLETE,
                                      enif_make_copy(env, s_ctx->eHandle),

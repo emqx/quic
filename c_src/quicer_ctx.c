@@ -498,11 +498,16 @@ get_conn_config(QuicerConnCTX *c_ctx)
 void
 cache_stream_id(QuicerStreamCTX *s_ctx)
 {
-  uint32_t bufferlen = sizeof(s_ctx->StreamID);
-  if (QUIC_FAILED(MsQuic->GetParam(
-          s_ctx->Stream, QUIC_PARAM_STREAM_ID, &bufferlen, &s_ctx->StreamID)))
+  // Caller retains a stream reference. GetParam may wait for its worker,
+  // so never pass shared storage or hold the stream mutex across the call.
+  uint64_t id = UNSET_STREAMID;
+  uint32_t bufferlen = sizeof(id);
+  if (QUIC_SUCCEEDED(MsQuic->GetParam(
+          s_ctx->Stream, QUIC_PARAM_STREAM_ID, &bufferlen, &id)))
     {
-      s_ctx->StreamID = UNSET_STREAMID;
+      enif_mutex_lock(s_ctx->lock);
+      s_ctx->StreamID = id;
+      enif_mutex_unlock(s_ctx->lock);
     }
 }
 

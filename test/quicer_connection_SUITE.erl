@@ -540,6 +540,51 @@ tc_conn_basic(Config) ->
         ct:fail("timeout waiting for DOWN from run process")
     end.
 
+tc_stream_id_during_start(Config) ->
+    Parent = self(),
+    Port = select_port(),
+    {Server, ServerRef} = spawn_monitor(fun() -> simple_conn_server(Parent, Config, Port) end),
+    receive
+        listener_ready -> ok
+    after 1000 -> ct:fail(listener_timeout)
+    end,
+    {ok, Conn} = quicer_nif:open_connection(maps:from_list(Config)),
+    {ok, Stream} = quicer:start_stream(Conn, [{active, false}]),
+    Readers = [
+        spawn_monitor(fun() ->
+            Parent ! {reader_ready, self()},
+            lists:foreach(
+                fun(_) ->
+                    case quicer:get_stream_id(Stream) of
+                        {ok, 0} -> ok;
+                        {error, invalid_state} -> ok
+                    end
+                end,
+                lists:seq(1, 1000)
+            )
+        end)
+     || _ <- lists:seq(1, 4)
+    ],
+    lists:foreach(
+        fun({Pid, _}) ->
+            receive
+                {reader_ready, Pid} -> ok
+            after 1000 -> ct:fail(reader_timeout)
+            end
+        end,
+        Readers
+    ),
+    {ok, Conn} = quicer:connect(
+        "localhost", Port, [{handle, Conn} | default_conn_opts(Config)], 5000
+    ),
+    lists:foreach(fun({_, Ref}) -> ensure_server_exit_normal(Ref) end, Readers),
+    ?assertEqual({ok, 0}, quicer:get_stream_id(Stream)),
+    ok = quicer:close_connection(Conn),
+    wait_conn_closed(Stream, 1000),
+    ?assertEqual({ok, 0}, quicer:get_stream_id(Stream)),
+    Server ! done,
+    ensure_server_exit_normal(ServerRef).
+
 tc_owner_handoff_during_start(Config) ->
     Parent = self(),
     Port = select_port(),
