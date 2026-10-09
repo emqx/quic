@@ -540,6 +540,103 @@ tc_conn_basic(Config) ->
         ct:fail("timeout waiting for DOWN from run process")
     end.
 
+tc_closed_queues_release_payload(Config) ->
+    {ok, Conn} = quicer_nif:open_connection(maps:from_list(Config)),
+    {ok, Stream} = quicer:start_stream(Conn, [{active, false}]),
+    Payload = crypto:strong_rand_bytes(65539),
+    erlang:garbage_collect(),
+    {binary, Before} = process_info(self(), binary),
+    [{Address, Size, Refs}] = lists:usort([B || B = {_, 65539, _} <- Before]),
+    ok = quicer_nif:enable_sig_buffer(Stream),
+    ok = quicer_nif:mock_buffer_sig(Stream, self(), {buffered, Stream, Payload}),
+    ok = quicer:async_shutdown_connection(Conn, 0, 0),
+    receive
+        {buffered, Stream, Payload} -> ok
+    after 1000 -> ct:fail(buffer_timeout)
+    end,
+    wait_conn_closed(Stream, 1000),
+    wait_conn_closed(Conn, 1000),
+    lists:foreach(
+        fun(_) ->
+            ?assertEqual({error, closed}, quicer_nif:enable_sig_buffer(Stream)),
+            ?assertEqual(
+                {error, closed}, quicer_nif:mock_buffer_sig(Stream, self(), {Stream, Payload})
+            ),
+            ?assertEqual({error, closed}, quicer_nif:flush_stream_buffered_sigs(Stream)),
+            ?assertEqual({error, closed}, quicer:async_accept_stream(Conn, [{active, false}]))
+        end,
+        lists:seq(1, 100)
+    ),
+    {ok, Listener} = quicer:listen(0, default_listen_opts(Config)),
+    ok = quicer:close_listener(Listener),
+    ?assertEqual({error, closed}, quicer:async_accept(Listener, #{})),
+    erlang:garbage_collect(),
+    {binary, After} = process_info(self(), binary),
+    ?assertEqual({Address, Size, Refs}, lists:keyfind(Address, 1, After)),
+    ?assertEqual(Size, byte_size(Payload)).
+
+tc_handoff_shutdown_race(Config) ->
+    {NewOwner, OwnerRef} = spawn_monitor(fun Drain() ->
+        receive
+            stop -> ok;
+            _ -> Drain()
+        end
+    end),
+    try
+        lists:foreach(
+            fun(_) ->
+                {ok, Conn} = quicer_nif:open_connection(maps:from_list(Config)),
+                {ok, Stream} = quicer:start_stream(Conn, [{active, false}]),
+                {Closer, Ref} = spawn_monitor(fun() ->
+                    ok = quicer:async_shutdown_connection(Conn, 0, 0)
+                end),
+                Result = quicer:handoff_stream(Stream, NewOwner),
+                ?assert(lists:member(Result, [ok, {error, closed}])),
+                receive
+                    {'DOWN', Ref, process, Closer, normal} -> ok;
+                    {'DOWN', Ref, process, Closer, Reason} -> ct:fail({close_failed, Reason})
+                after 1000 -> ct:fail(close_timeout)
+                end,
+                wait_conn_closed(Stream, 1000),
+                wait_conn_closed(Conn, 1000)
+            end,
+            lists:seq(1, 20)
+        )
+    after
+        NewOwner ! stop,
+        receive
+            {'DOWN', OwnerRef, process, NewOwner, normal} -> ok
+        after 1000 -> ct:fail(owner_timeout)
+        end
+    end.
+
+tc_accept_shutdown_race(Config) ->
+    lists:foreach(
+        fun(_) ->
+            {ok, Conn} = quicer_nif:open_connection(maps:from_list(Config)),
+            Accept = fun() ->
+                lists:foreach(
+                    fun(_) ->
+                        Result = quicer:async_accept_stream(Conn, [{active, false}]),
+                        ?assert(lists:member(Result, [{ok, Conn}, {error, closed}]))
+                    end,
+                    lists:seq(1, 100)
+                )
+            end,
+            ?assertEqual(
+                [ok, ok, ok],
+                run_start_race([
+                    Accept,
+                    Accept,
+                    fun() -> quicer:async_shutdown_connection(Conn, 0, 0) end
+                ])
+            ),
+            wait_conn_closed(Conn, 1000),
+            ?assertEqual({error, closed}, quicer:async_accept_stream(Conn, [{active, false}]))
+        end,
+        lists:seq(1, 20)
+    ).
+
 tc_native_identity_during_close(Config) ->
     {ok, Conn} = quicer_nif:open_connection(maps:from_list(Config)),
     {ok, Stream} = quicer:start_stream(Conn, [{active, false}]),

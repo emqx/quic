@@ -203,6 +203,7 @@ ServerListenerCallback(__unused_parm__ HQUIC Listener,
 
           // However, we still need to free the c_ctx
           // note, we don't hold the lock of c_ctx since it is new conn.
+          enif_clear_env(env); // drop the unsent report's self-reference
           put_conn_handle(c_ctx);
           goto Error;
         }

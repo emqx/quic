@@ -1014,11 +1014,23 @@ async_accept2(ErlNifEnv *env,
       return ERROR_TUPLE_2(ATOM_BAD_PID);
     }
 
-  AcceptorEnqueue(l_ctx->acceptor_queue, acceptor);
-
-  assert(enif_is_process_alive(env, &(acceptor->Pid)));
-
-  return SUCCESS(listener);
+  if (!get_listener_handle(l_ctx))
+    {
+      AcceptorDestroy(acceptor);
+      return ERROR_TUPLE_2(ATOM_CLOSED);
+    }
+  enif_mutex_lock(l_ctx->lock);
+  ERL_NIF_TERM result = ERROR_TUPLE_2(ATOM_CLOSED);
+  if (!l_ctx->is_closed)
+    {
+      AcceptorEnqueue(l_ctx->acceptor_queue, acceptor);
+      acceptor = NULL;
+      result = SUCCESS(listener);
+    }
+  enif_mutex_unlock(l_ctx->lock);
+  AcceptorDestroy(acceptor);
+  put_listener_handle(l_ctx);
+  return result;
 }
 
 ERL_NIF_TERM
@@ -1355,6 +1367,11 @@ handle_connection_event_shutdown_complete(QuicerConnCTX *c_ctx,
   assert(c_ctx->acceptor_queue);
   ACCEPTOR *acc = NULL;
   ErlNifEnv *env = c_ctx->env;
+  // Close acceptor admission before draining: an admitted accept either
+  // enqueues before this point or returns closed.
+  enif_mutex_lock(c_ctx->lock);
+  c_ctx->is_shutdown_complete = TRUE;
+  enif_mutex_unlock(c_ctx->lock);
   TP_CB_3(shutdown_complete,
           (uintptr_t)c_ctx->Connection,
           Event->SHUTDOWN_COMPLETE.AppCloseInProgress);

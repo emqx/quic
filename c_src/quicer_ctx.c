@@ -104,6 +104,12 @@ destroy_l_ctx(QuicerListenerCTX *l_ctx)
       l_ctx->is_monitored = FALSE;
     }
   enif_mutex_unlock(l_ctx->lock);
+  // Native close has drained callbacks; no admitted operation remains.
+  AcceptorQueueDestroy(l_ctx->acceptor_queue);
+  l_ctx->acceptor_queue = NULL;
+  CXPLAT_FREE(l_ctx->ssl_keylogfile, QUICER_TRACE);
+  l_ctx->ssl_keylogfile = NULL;
+  enif_clear_env(l_ctx->env);
   enif_release_resource(l_ctx);
 }
 
@@ -177,6 +183,20 @@ destroy_c_ctx(QuicerConnCTX *c_ctx)
       c_ctx->is_monitored = FALSE;
     }
   enif_mutex_unlock(c_ctx->lock);
+  // The final native reference owns these fields exclusively, and
+  // ConnectionClose has stopped MsQuic's writes to TlsSecrets. Keep only
+  // metadata needed by closed-term queries until VM GC.
+  CXPLAT_FREE(c_ctx->TlsSecrets, QUICER_TLS_SECRETS);
+  c_ctx->TlsSecrets = NULL;
+  CXPLAT_FREE(c_ctx->ResumptionTicket, QUICER_RESUME_TICKET);
+  c_ctx->ResumptionTicket = NULL;
+  CXPLAT_FREE(c_ctx->ssl_keylogfile, QUICER_TRACE);
+  c_ctx->ssl_keylogfile = NULL;
+  X509_free(c_ctx->peer_cert);
+  c_ctx->peer_cert = NULL;
+  AcceptorQueueDestroy(c_ctx->acceptor_queue);
+  c_ctx->acceptor_queue = NULL;
+  enif_clear_env(c_ctx->env);
   enif_release_resource(c_ctx);
 }
 
@@ -272,7 +292,11 @@ destroy_s_ctx(QuicerStreamCTX *s_ctx)
       s_ctx->is_monitored = FALSE;
     }
   enif_mutex_unlock(s_ctx->lock);
+  stream_recv_chain_free(s_ctx);
+  cleanup_owner_signals(s_ctx);
+  enif_clear_env(s_ctx->env);
   enif_free_env(s_ctx->imm_env);
+  s_ctx->imm_env = NULL;
   enif_release_resource(s_ctx);
 }
 

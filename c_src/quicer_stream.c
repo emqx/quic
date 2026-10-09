@@ -432,9 +432,23 @@ async_accept_stream2(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
       return ERROR_TUPLE_2(ATOM_PARAM_ERROR);
     }
 
-  AcceptorEnqueue(c_ctx->acceptor_queue, acceptor);
-  ERL_NIF_TERM connectionHandle = enif_make_resource(env, c_ctx);
-  return SUCCESS(connectionHandle);
+  if (!get_conn_handle(c_ctx))
+    {
+      AcceptorDestroy(acceptor);
+      return ERROR_TUPLE_2(ATOM_CLOSED);
+    }
+  ERL_NIF_TERM result = ERROR_TUPLE_2(ATOM_CLOSED);
+  enif_mutex_lock(c_ctx->lock);
+  if (!c_ctx->is_shutdown_complete)
+    {
+      AcceptorEnqueue(c_ctx->acceptor_queue, acceptor);
+      acceptor = NULL;
+      result = SUCCESS(enif_make_resource(env, c_ctx));
+    }
+  enif_mutex_unlock(c_ctx->lock);
+  AcceptorDestroy(acceptor);
+  put_conn_handle(c_ctx);
+  return result;
 }
 
 ERL_NIF_TERM
@@ -1385,6 +1399,10 @@ signal_or_buffer(QuicerStreamCTX *s_ctx,
     {
       ErlNifEnv *q_env = s_ctx->sig_queue->env;
       OWNER_SIGNAL *sig = OwnerSignalAlloc();
+      if (!sig)
+        {
+          return FALSE;
+        }
       sig->msg = enif_make_copy(q_env, msg);
       sig->orig_owner = enif_make_pid(q_env, owner_pid);
       OwnerSignalEnqueue(s_ctx->sig_queue, sig);
@@ -1437,7 +1455,16 @@ mock_buffer_sig(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
       return ERROR_TUPLE_2(ATOM_BAD_PID);
     }
 
+  if (!get_stream_handle(s_ctx))
+    {
+      return ERROR_TUPLE_2(ATOM_CLOSED);
+    }
   enif_mutex_lock(s_ctx->lock);
+  if (s_ctx->is_shutdown_complete)
+    {
+      res = ERROR_TUPLE_2(ATOM_CLOSED);
+      goto Exit;
+    }
   if (!s_ctx->sig_queue)
     {
       res = ERROR_TUPLE_2(ATOM_NONE);
@@ -1450,6 +1477,7 @@ mock_buffer_sig(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
     }
 Exit:
   enif_mutex_unlock(s_ctx->lock);
+  put_stream_handle(s_ctx);
   return res;
 }
 
@@ -1465,12 +1493,21 @@ flush_stream_buffered_sigs(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
     {
       return ERROR_TUPLE_2(ATOM_BADARG);
     }
+  if (!get_stream_handle(s_ctx))
+    {
+      return ERROR_TUPLE_2(ATOM_CLOSED);
+    }
   enif_mutex_lock(s_ctx->lock);
-  if (!flush_sig_buffer(env, s_ctx))
+  if (s_ctx->is_shutdown_complete)
+    {
+      res = ERROR_TUPLE_2(ATOM_CLOSED);
+    }
+  else if (!flush_sig_buffer(env, s_ctx))
     {
       res = ERROR_TUPLE_2(ATOM_NONE);
     }
   enif_mutex_unlock(s_ctx->lock);
+  put_stream_handle(s_ctx);
   return res;
 }
 
@@ -1492,14 +1529,30 @@ enable_sig_buffer(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
       return ERROR_TUPLE_2(ATOM_BADARG);
     }
 
-  enif_mutex_lock(s_ctx->lock);
-  if (!s_ctx->sig_queue)
+  if (!get_stream_handle(s_ctx))
     {
-      s_ctx->owner->active = ACCEPTOR_RECV_MODE_PASSIVE;
+      return ERROR_TUPLE_2(ATOM_CLOSED);
+    }
+  enif_mutex_lock(s_ctx->lock);
+  if (s_ctx->is_shutdown_complete)
+    {
+      res = ERROR_TUPLE_2(ATOM_CLOSED);
+    }
+  else if (!s_ctx->sig_queue)
+    {
       s_ctx->sig_queue = OwnerSignalQueueNew();
-      OwnerSignalQueueInit(s_ctx->sig_queue);
+      if (s_ctx->sig_queue)
+        {
+          OwnerSignalQueueInit(s_ctx->sig_queue);
+          s_ctx->owner->active = ACCEPTOR_RECV_MODE_PASSIVE;
+        }
+      else
+        {
+          res = ERROR_TUPLE_2(ATOM_ERROR_NOT_ENOUGH_MEMORY);
+        }
     }
   enif_mutex_unlock(s_ctx->lock);
+  put_stream_handle(s_ctx);
 
   return res;
 }
