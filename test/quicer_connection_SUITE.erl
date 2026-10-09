@@ -436,6 +436,48 @@ tc_conn_enumeration_ready(_Config) ->
     ?retry(10, 100, ?assertEqual(1, quicer:get_registration_refcnt(Reg))),
     ok = quicer:close_registration(Reg).
 
+tc_peer_stream_owner_exit(Config) ->
+    Parent = self(),
+    Port = select_port(),
+    {ok, Listener} = quicer:listen(Port, default_listen_opts(Config)),
+    {Client, ClientRef} = spawn_monitor(fun() ->
+        {ok, Conn} = quicer:connect("localhost", Port, default_conn_opts(Config), 5000),
+        receive
+            go -> ok
+        end,
+        {ok, Stream} = quicer:start_stream(Conn, [{active, false}]),
+        {ok, 4} = quicer:async_send(Stream, <<"test">>),
+        receive
+            done -> quicer:close_connection(Conn)
+        after 5000 -> ct:fail(client_timeout)
+        end
+    end),
+    {ok, Conn} = quicer:accept(Listener, [], 5000),
+    {ok, Conn} = quicer:handshake(Conn),
+    {Owner, OwnerRef} = spawn_monitor(fun() ->
+        {ok, Conn} = quicer:async_accept_stream(Conn, [{active, false}]),
+        Parent ! {acceptor_ready, self()},
+        receive
+            {quic, new_stream, Stream, _} -> Parent ! {forwarded_stream, Stream}
+        after 5000 -> ct:fail(stream_timeout)
+        end
+    end),
+    receive
+        {acceptor_ready, Owner} -> Client ! go
+    after 1000 -> ct:fail(acceptor_timeout)
+    end,
+    Stream =
+        receive
+            {forwarded_stream, S} -> S
+        after 5000 -> ct:fail(forward_timeout)
+        end,
+    ensure_server_exit_normal(OwnerRef),
+    wait_conn_closed(Stream, 1000),
+    quicer:close_connection(Conn),
+    quicer:close_listener(Listener),
+    Client ! done,
+    ensure_server_exit_normal(ClientRef).
+
 check_enumerated_owners(Reg, Pid, Ref) ->
     receive
         {'DOWN', Ref, process, Pid, normal} -> ok;

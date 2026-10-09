@@ -1459,10 +1459,14 @@ handle_connection_event_peer_stream_started(QuicerConnCTX *c_ctx,
 
   ERL_NIF_TERM report = make_event_with_props(
       env, ATOM_NEW_STREAM, eHandle, props_name, props_value, 2);
+  // Delivery publishes the resource. Serialize monitor/callback setup with
+  // ownership transfer by any recipient of that term.
+  enif_mutex_lock(s_ctx->lock);
   if (!enif_send(NULL, acc_pid, NULL, report))
     {
       if (is_orphan)
         {
+          enif_mutex_unlock(s_ctx->lock);
           return selected_owner_unreachable(s_ctx);
         }
       else
@@ -1479,6 +1483,7 @@ handle_connection_event_peer_stream_started(QuicerConnCTX *c_ctx,
           s_ctx->owner = acc;
           if (!acc)
             {
+              enif_mutex_unlock(s_ctx->lock);
               return selected_owner_unreachable(s_ctx);
             }
           CxPlatCopyMemory(acc, c_ctx->owner, sizeof(ACCEPTOR));
@@ -1490,6 +1495,7 @@ handle_connection_event_peer_stream_started(QuicerConnCTX *c_ctx,
               env, ATOM_NEW_STREAM, eHandle, props_name, props_value, 2);
           if (!enif_send(NULL, acc_pid, NULL, report))
             {
+              enif_mutex_unlock(s_ctx->lock);
               return selected_owner_unreachable(s_ctx);
             }
         }
@@ -1501,17 +1507,27 @@ handle_connection_event_peer_stream_started(QuicerConnCTX *c_ctx,
     {
       s_ctx->is_monitored = TRUE;
     }
-  else // mon_res > 0
-    {
-      // unlikely
-      // owner pid is dead, but message is sent
-      return selected_owner_unreachable(s_ctx);
-    }
 
   s_ctx->is_closed = FALSE;
   CXPLAT_FRE_ASSERTMSG(s_ctx, "s_ctx must be validate");
   MsQuic->SetCallbackHandler(
       Event->PEER_STREAM_STARTED.Stream, stream_callback, s_ctx);
+  enif_mutex_unlock(s_ctx->lock);
+  if (mon_res > 0)
+    {
+      // The resource has escaped; native rejection would invalidate a
+      // handle another process may already be using. Accept, then shut down
+      // through the normal callback/refcount protocol instead.
+      if (QUIC_FAILED(
+              MsQuic->StreamShutdown(Event->PEER_STREAM_STARTED.Stream,
+                                     QUIC_STREAM_SHUTDOWN_FLAG_ABORT
+                                         | QUIC_STREAM_SHUTDOWN_FLAG_IMMEDIATE,
+                                     0)))
+        {
+          MsQuic->ConnectionShutdown(
+              c_ctx->Connection, QUIC_CONNECTION_SHUTDOWN_FLAG_SILENT, 0);
+        }
+    }
   return QUIC_STATUS_SUCCESS;
 }
 
