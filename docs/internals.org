@@ -317,11 +317,12 @@ When the file is omitted, `verify_default_paths => true` selects MsQuic's
 default trust provider. Otherwise the trust store is empty and verification
 of any presented client certificate fails during the handshake.
 
-MsQuic 2.5.12 normally loads the default OpenSSL roots before adding a CA
-file. The patch in `msquic_patches/disable-default-verify-paths.patch` lets
-Quicer skip that first step per listener. Check this patch when updating
-MsQuic. On macOS, the empty and file-only stores also select OpenSSL to
-avoid using the native trust provider.
+MsQuic 2.5.14 skips the default OpenSSL roots when a client or listener
+supplies `cacertfile`.
+Without a CA file, `msquic_patches/disable-default-verify-paths.patch`
+lets Quicer keep a listener's trust store empty. Check this patch when
+updating MsQuic. On macOS, the empty and file-only stores also select
+OpenSSL to avoid using the native trust provider.
 
 OpenSSL also uses this store to build the server's own chain when
 `certfile` contains only the leaf certificate. Skipping the default paths
