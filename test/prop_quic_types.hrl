@@ -50,6 +50,8 @@
     %-| {key, file:filename()}. %% @FIXME reflect in types
     | {keyfile, file:filename()}
     | {verify, none | peer | verify_peer | verify_none}
+    | {fail_if_no_peer_cert, boolean()}
+    | {verify_default_paths, boolean()}
     | {custom_verify, boolean()}
     | {cacertfile, file:filename()}
     | {password, string()}

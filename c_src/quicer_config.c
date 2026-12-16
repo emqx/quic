@@ -214,10 +214,15 @@ ERL_NIF_TERM
 ServerLoadConfiguration(ErlNifEnv *env,
                         const ERL_NIF_TERM *option,
                         HQUIC Registration,
-                        HQUIC *Configuration,
+                        QuicerConfigCTX *config_ctx,
                         QUIC_CREDENTIAL_CONFIG *CredConfig)
 {
   QUIC_SETTINGS Settings = { 0 };
+  HQUIC *Configuration = &config_ctx->Configuration;
+  // A connection keeps its original configuration across listener restarts.
+  config_ctx->allow_no_peer_cert
+      = (CredConfig->Flags & QUIC_CREDENTIAL_FLAG_DEFER_CERTIFICATE_VALIDATION)
+        != 0;
 
   if (!create_settings(env, option, &Settings))
     {

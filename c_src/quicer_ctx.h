@@ -87,6 +87,7 @@ typedef struct QuicerConfigCTX
   ErlNifEnv *env;
   HQUIC Configuration;
   CXPLAT_REF_COUNT ref_count;
+  BOOLEAN allow_no_peer_cert;
 } QuicerConfigCTX;
 
 typedef struct QuicerListenerCTX

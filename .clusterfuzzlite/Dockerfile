@@ -5,7 +5,7 @@ FROM gcr.io/oss-fuzz-base/base-builder
 # Dependency bots can use this metadata-only ARG to track msquic releases; keep
 # it in sync with /MSQUIC_VERSION, which remains the build-time source of truth.
 # renovate: datasource=github-tags depName=microsoft/msquic versioning=semver
-ARG MSQUIC_VERSION=v2.5.7
+ARG MSQUIC_VERSION=v2.5.14
 
 # Build deps:
 #  - erlang-dev: provides erl_nif.h (we only need the HEADER; the harnesses

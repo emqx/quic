@@ -157,6 +157,8 @@ ERL_NIF_TERM ATOM_ALPN;
 ERL_NIF_TERM ATOM_HANDLE;
 ERL_NIF_TERM ATOM_VERIFY;
 ERL_NIF_TERM ATOM_CUSTOM_VERIFY;
+ERL_NIF_TERM ATOM_FAIL_IF_NO_PEER_CERT;
+ERL_NIF_TERM ATOM_VERIFY_DEFAULT_PATHS;
 ERL_NIF_TERM ATOM_PEER;
 ERL_NIF_TERM ATOM_NONE;
 ERL_NIF_TERM ATOM_CACERTFILE;
@@ -747,6 +749,8 @@ ERL_NIF_TERM ATOM_QUIC_SEND_ECN_CONGESTION_COUNT;
   ATOM(ATOM_HANDLE, handle);                                                  \
   ATOM(ATOM_VERIFY, verify);                                                  \
   ATOM(ATOM_CUSTOM_VERIFY, custom_verify);                                    \
+  ATOM(ATOM_FAIL_IF_NO_PEER_CERT, fail_if_no_peer_cert);                      \
+  ATOM(ATOM_VERIFY_DEFAULT_PATHS, verify_default_paths);                      \
   ATOM(ATOM_CACERTFILE, cacertfile);                                          \
   ATOM(ATOM_PEER, peer);                                                      \
   ATOM(ATOM_NONE, none);                                                      \

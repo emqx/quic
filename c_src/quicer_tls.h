@@ -22,6 +22,8 @@ BOOLEAN parse_cert_options(ErlNifEnv *env,
                            ERL_NIF_TERM options,
                            QUIC_CREDENTIAL_CONFIG *CredConfig);
 
+BOOLEAN custom_verify_enabled(ErlNifEnv *env, ERL_NIF_TERM options);
+
 BOOLEAN
 parse_verify_options(ErlNifEnv *env,
                      ERL_NIF_TERM options,

@@ -201,10 +201,37 @@ parse_cert_options(ErlNifEnv *env,
   return result;
 }
 
+BOOLEAN
+custom_verify_enabled(ErlNifEnv *env, ERL_NIF_TERM options)
+{
+  ERL_NIF_TERM value;
+  return enif_get_map_value(env, options, ATOM_CUSTOM_VERIFY, &value)
+         && IS_SAME_TERM(value, ATOM_TRUE);
+}
+
+// Keep the caller's default when the listener option is absent.
+static BOOLEAN
+parse_optional_bool(ErlNifEnv *env,
+                    ERL_NIF_TERM options,
+                    ERL_NIF_TERM key,
+                    BOOLEAN *value)
+{
+  ERL_NIF_TERM term;
+  if (!enif_get_map_value(env, options, key, &term))
+    {
+      return TRUE;
+    }
+  if (!IS_SAME_TERM(term, ATOM_TRUE) && !IS_SAME_TERM(term, ATOM_FALSE))
+    {
+      return FALSE;
+    }
+  *value = IS_SAME_TERM(term, ATOM_TRUE);
+  return TRUE;
+}
+
 /*
- * Parse verify option for listener (server)
- *  verify : boolean() | undefined
- *  output *is_verify if is_verify is not NULL
+ * Report whether built-in peer verification was requested, independently
+ * of the owner's custom verification callback.
  */
 BOOLEAN
 parse_verify_options(ErlNifEnv *env,
@@ -215,23 +242,16 @@ parse_verify_options(ErlNifEnv *env,
 {
 
   BOOLEAN verify = load_verify(env, &options, FALSE);
-  ERL_NIF_TERM tmp_term;
-  BOOLEAN custom_verify = FALSE;
-
-  if (enif_get_map_value(env, options, ATOM_CUSTOM_VERIFY, &tmp_term))
-    {
-      if (IS_SAME_TERM(tmp_term, ATOM_TRUE))
-        {
-          custom_verify = TRUE;
-        }
-    }
+  BOOLEAN custom_verify = custom_verify_enabled(env, options);
 
   if (is_verify)
     {
       *is_verify = verify;
     }
 
-  if (custom_verify)
+  // Request the certificate event even when MsQuic uses its default trust
+  // store. Both peercert/1 and deferred validation need this event.
+  if (custom_verify || (is_server && verify))
     {
       CredConfig->Flags |= QUIC_CREDENTIAL_FLAG_INDICATE_CERTIFICATE_RECEIVED;
       if (is_server)
@@ -239,40 +259,25 @@ parse_verify_options(ErlNifEnv *env,
           CredConfig->Flags
               |= QUIC_CREDENTIAL_FLAG_REQUIRE_CLIENT_AUTHENTICATION;
         }
-      if (is_verify)
-        {
-          *is_verify = TRUE; // custom verify is always enabled
-        }
     }
 
   if (!verify)
     {
       CredConfig->Flags |= QUIC_CREDENTIAL_FLAG_NO_CERTIFICATE_VALIDATION;
     }
-  else
+  else if (!is_server)
     {
-      // Verify peer is enabled
-      if (is_server)
+      ERL_NIF_TERM tmp;
+      if (enif_get_map_value(env, options, ATOM_CACERTFILE, &tmp))
         {
+          CredConfig->Flags |= QUIC_CREDENTIAL_FLAG_SET_CA_CERTIFICATE_FILE;
+          CredConfig->CaCertificateFile = str_from_map(
+              env, ATOM_CACERTFILE, &options, NULL, PATH_MAX + 1);
           CredConfig->Flags
-              |= QUIC_CREDENTIAL_FLAG_REQUIRE_CLIENT_AUTHENTICATION;
+              |= QUIC_CREDENTIAL_FLAG_INDICATE_CERTIFICATE_RECEIVED;
         }
-      else
-        {
-          ERL_NIF_TERM tmp;
-          if (enif_get_map_value(env, options, ATOM_CACERTFILE, &tmp))
-            {
-              // cacertfile is set, use it for OpenSSL validation.
-              CredConfig->Flags
-                  |= QUIC_CREDENTIAL_FLAG_SET_CA_CERTIFICATE_FILE;
-              CredConfig->CaCertificateFile = str_from_map(
-                  env, ATOM_CACERTFILE, &options, NULL, PATH_MAX + 1);
-              CredConfig->Flags
-                  |= QUIC_CREDENTIAL_FLAG_INDICATE_CERTIFICATE_RECEIVED;
-            }
-          CredConfig->Flags
-              |= QUIC_CREDENTIAL_FLAG_USE_TLS_BUILTIN_CERTIFICATE_VALIDATION;
-        }
+      CredConfig->Flags
+          |= QUIC_CREDENTIAL_FLAG_USE_TLS_BUILTIN_CERTIFICATE_VALIDATION;
     }
   return TRUE;
 }
@@ -450,10 +455,8 @@ eoptions_to_cred_config(ErlNifEnv *env,
     {
       ret = ATOM_VERIFY;
       goto exit;
-      ;
     }
 
-  // Hanlde the `cacertfile` options
   if (!parse_cacertfile_option(env, eoptions, &cacertfile))
     {
       // TLS opt error not file content error
@@ -461,26 +464,51 @@ eoptions_to_cred_config(ErlNifEnv *env,
       goto exit;
     }
 
-  // Set flags for certificate verification
-  if (is_verify && cacertfile)
-    { // === START of verify peer with cacertfile === //
+  if (is_verify)
+    {
+      BOOLEAN verify_default_paths = FALSE;
+      BOOLEAN fail_if_no_peer_cert = TRUE;
+      if (!parse_optional_bool(
+              env, eoptions, ATOM_VERIFY_DEFAULT_PATHS, &verify_default_paths))
+        {
+          ret = ATOM_VERIFY_DEFAULT_PATHS;
+          goto exit;
+        }
+      if (!parse_optional_bool(
+              env, eoptions, ATOM_FAIL_IF_NO_PEER_CERT, &fail_if_no_peer_cert))
+        {
+          ret = ATOM_FAIL_IF_NO_PEER_CERT;
+          goto exit;
+        }
 
-      CredConfig->Flags |= QUIC_CREDENTIAL_FLAG_INDICATE_CERTIFICATE_RECEIVED;
+      // Start with an empty OpenSSL store unless system trust is the
+      // selected source. This also avoids the native trust store on macOS.
+      if (cacertfile || !verify_default_paths)
+        {
+          CredConfig->Flags
+              |= QUIC_CREDENTIAL_FLAG_USE_TLS_BUILTIN_CERTIFICATE_VALIDATION
+                 | QUIC_CREDENTIAL_FLAG_NO_DEFAULT_VERIFY_PATHS;
+        }
+      if (!fail_if_no_peer_cert)
+        {
+          // Keep the CertificateRequest. MsQuic now delegates the decision
+          // for both missing and invalid certificates to the event handler.
+          CredConfig->Flags
+              |= QUIC_CREDENTIAL_FLAG_DEFER_CERTIFICATE_VALIDATION;
+        }
+    }
+
+  if (cacertfile
+      && (CredConfig->Flags
+          & QUIC_CREDENTIAL_FLAG_REQUIRE_CLIENT_AUTHENTICATION))
+    {
       CredConfig->Flags |= QUIC_CREDENTIAL_FLAG_SET_CA_CERTIFICATE_FILE;
       CredConfig->CaCertificateFile = cacertfile;
       cacertfile = NULL;
-#if defined(__APPLE__)
-      // This seems only needed for macOS
-      CredConfig->Flags
-          |= QUIC_CREDENTIAL_FLAG_USE_TLS_BUILTIN_CERTIFICATE_VALIDATION;
-#endif // __APPLE__
-    }  // === END of verify peer with cacertfile === //
+    }
   else
-    { // NO verify peer
-      CredConfig->Flags |= QUIC_CREDENTIAL_FLAG_NO_CERTIFICATE_VALIDATION;
-      // since we don't use cacertfile, free it
+    {
       free(cacertfile);
-      cacertfile = NULL;
     }
   return ATOM_OK;
 

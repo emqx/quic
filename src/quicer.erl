@@ -330,6 +330,16 @@ terminate_listener(AppName) when is_atom(AppName) ->
 
 %% @doc Start listen on Port or "HOST:PORT".
 %%
+%% Put the server certificate first in certfile, followed by its intermediate
+%% CA certificates in chain order. The listener may have no access to the
+%% system trust store to fill in missing intermediates.
+%%
+%% With verify set to peer or verify_peer, the listener requires a valid
+%% client certificate. The listener trusts only the CAs in cacertfile.
+%% If cacertfile is omitted, verification fails unless verify_default_paths
+%% is explicitly set to true. Set fail_if_no_peer_cert to false to allow
+%% clients without a certificate. Presented certificates must still verify.
+%%
 %% listener_handle() is used for accepting new connection.
 %% notes,
 %%
@@ -345,6 +355,8 @@ terminate_listener(AppName) when is_atom(AppName) ->
     | {error, quic_tls}
     %% bad cacert file
     | {error, cacertfile}
+    | {error, fail_if_no_peer_cert}
+    | {error, verify_default_paths}
     %% wrong registration opt
     | {error, quic_registration}
     | {error, badarg}
@@ -454,45 +466,37 @@ async_connect(Host, Port, Opts) when is_map(Opts) ->
 %% @see handshake/2
 -spec handshake(connection_handle()) ->
     {ok, connection_handle()}
+    | {ok, connection_handle(), peer_cert_info()}
     | {error, any()}.
 handshake(Conn) ->
     handshake(Conn, 5000).
 
 -spec handshake(connection_handle(), timeout()) ->
     {ok, connection_handle()}
-    | {ok, connection_handle(), cert_and_chain()}
+    | {ok, connection_handle(), peer_cert_info()}
     | {error, any()}.
 handshake(Conn, Timeout) ->
-    case async_handshake(Conn) of
-        {error, _} = E ->
-            E;
-        ok ->
-            receive
-                {quic, connected, Conn, _} -> {ok, Conn};
-                {quic, closed, Conn, _Flags} -> {error, closed};
-                {quic, peer_cert_received, Conn, CertAndChain} -> {ok, Conn, CertAndChain}
-            after Timeout ->
-                {error, timeout}
-            end
-    end.
+    await_handshake(Conn, async_handshake(Conn), Timeout).
 
 %% @doc Complete TLS handshake after accepted a Connection
 %% @see handshake/2
 %% @see async_handshake/1
 -spec handshake(connection_handle(), conn_opts(), timeout()) ->
     {ok, connection_handle()}
+    | {ok, connection_handle(), peer_cert_info()}
     | {error, any()}.
 handshake(Conn, ConnOpts, Timeout) ->
-    case async_handshake(Conn, ConnOpts) of
-        {error, _} = E ->
-            E;
-        ok ->
-            receive
-                {quic, connected, Conn, _} -> {ok, Conn};
-                {quic, closed, Conn, _Flags} -> {error, closed}
-            after Timeout ->
-                {error, timeout}
-            end
+    await_handshake(Conn, async_handshake(Conn, ConnOpts), Timeout).
+
+await_handshake(_Conn, {error, _} = Error, _Timeout) ->
+    Error;
+await_handshake(Conn, ok, Timeout) ->
+    receive
+        {quic, connected, Conn, _} -> {ok, Conn};
+        {quic, closed, Conn, _Flags} -> {error, closed};
+        {quic, peer_cert_received, Conn, CertInfo} -> {ok, Conn, CertInfo}
+    after Timeout ->
+        {error, timeout}
     end.
 
 %% @doc Complete TLS handshake after accepted a Connection.

@@ -114,4 +114,12 @@ case $VERSION in
     v2.5.5)
         patch_2_5_5
         ;;
+    v2.5.12|v2.5.14)
+        # Required for listener CA isolation. Fail the build if the patch
+        # cannot be applied or verified on a previously patched checkout.
+        trust_patch=../msquic_patches/disable-default-verify-paths.patch
+        if ! git apply --reverse --check "$trust_patch" 2>/dev/null; then
+            git apply "$trust_patch"
+        fi
+        ;;
 esac
