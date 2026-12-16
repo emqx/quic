@@ -874,3 +874,17 @@ enif_thread_type(void)
 {
   return 0;
 }
+
+ERL_NIF_TERM
+enif_make_new_map(ErlNifEnv *env)
+{
+  (void)env;
+  return nifshim_new_map();
+}
+
+int
+enif_compare_monitors(const ErlNifMonitor *monitor1,
+                      const ErlNifMonitor *monitor2)
+{
+  return memcmp(monitor1, monitor2, sizeof(*monitor1)) == 0 ? 0 : 1;
+}
