@@ -76,6 +76,50 @@ receive {quic, <<"pong">>, Stm, _Props} -> ok end,
 ok = quicer:close_connection(Conn).
 ```
 
+## Optional client certificates
+
+By default, a listener does not request a client certificate. With
+`verify => verify_peer` (or `peer`), a listener requires a valid client
+certificate. Choose how the listener verifies client certificates.
+
+* Set `cacertfile` to trust only the CAs in that file. This takes precedence
+  over `verify_default_paths`.
+* Omit `cacertfile` and set `verify_default_paths => true` to use MsQuic's
+  system trust store.
+
+`verify_default_paths` defaults to `false`. With neither trust source configured,
+the listener starts but rejects every presented certificate during the
+handshake, including when `custom_verify` is enabled. This listener option
+does not change how clients verify servers.
+
+Put the server certificate first in `certfile`, followed by each intermediate
+CA certificate in order toward the root. Omit the root. When the listener
+uses an empty trust store or only `cacertfile`, OpenSSL cannot fetch missing
+intermediates from the system store. A client that trusts the root can then
+fail with `cert_untrusted_root`.
+
+To allow clients without a certificate, set `fail_if_no_peer_cert` to `false`.
+This also works when no CAs are configured.
+
+```erlang
+{ok, Listener} = quicer:listen(4567, #{
+    alpn => ["sample"],
+    certfile => "server-chain.pem",
+    keyfile => "server.key",
+    verify => verify_peer,
+    cacertfile => "client-ca.pem",
+    fail_if_no_peer_cert => false
+}).
+```
+
+The listener still rejects invalid certificates. After a successful handshake,
+`quicer:peercert(Conn)` returns `{ok, DerCert}` for a verified client or
+`{error, no_peercert}` for a client that sent no certificate.
+
+`fail_if_no_peer_cert` defaults to `true` and only applies to listeners using
+`peer` or `verify_peer`. For applications using
+`custom_verify`, see [Peer Certificate Received](docs/messages_to_owner.md#peer-certificate-received).
+
 ## Try connect to Google with QUIC transport
 
 ``` erlang

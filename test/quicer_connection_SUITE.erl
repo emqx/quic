@@ -541,6 +541,277 @@ run_tc_conn_custom_ca_other(Config) ->
     SPid ! done,
     ensure_server_exit_normal(Ref).
 
+tc_optional_client_cert(Config) ->
+    Opts = [{fail_if_no_peer_cert, false} | default_listen_opts_client_cert(Config)],
+    lists:foreach(
+        fun(ListenerOpts) ->
+            with_client_cert(ListenerOpts, default_conn_opts_verify(Config, "ca"), fun(Server, _) ->
+                ?assertEqual({ok, Server}, quicer:handshake(Server)),
+                ?assertEqual({error, no_peercert}, quicer:peercert(Server))
+            end)
+        end,
+        [Opts, proplists:delete(cacertfile, Opts)]
+    ),
+    check_trusted_client_cert(Opts, default_conn_opts_client_cert(Config, "ca")).
+
+check_trusted_client_cert(Opts, ClientOpts) ->
+    Cert = quicer_test_lib:read_ca_cert_bin(proplists:get_value(certfile, ClientOpts)),
+    with_client_cert(Opts, ClientOpts, fun(Server, _) ->
+        ?assertEqual({ok, Server}, quicer:handshake(Server)),
+        ?assertEqual({ok, Cert}, quicer:peercert(Server))
+    end).
+
+tc_client_cert_default_store(Config) ->
+    DataDir = ?config(data_dir, Config),
+    with_default_store(filename:join(DataDir, "ca.pem"), fun(Peer) ->
+        ok = peer:call(Peer, ?MODULE, check_default_store, [DataDir], 10000)
+    end).
+
+tc_server_cert_chain(Config) ->
+    DataDir = ?config(data_dir, Config),
+    %% Only the listener's VM can find the intermediate in its default store.
+    Store = filename:join(DataDir, "intermediate1-root-bundle.pem"),
+    with_default_store(Store, fun(Peer) ->
+        ClientOpts = default_conn_opts_verify(Config, "root"),
+        Leaf = #{
+            alpn => ["sample"],
+            certfile => filename:join(DataDir, "server1.pem"),
+            keyfile => filename:join(DataDir, "server1.key"),
+            verify => verify_peer,
+            fail_if_no_peer_cert => false
+        },
+        Chain = Leaf#{certfile => filename:join(DataDir, "server1-intermediate1-bundle.pem")},
+        Connect = fun(Server, Trust) ->
+            connect_to_chain_listener(Peer, maps:merge(Server, Trust), ClientOpts)
+        end,
+        %% Only the system store contains the missing intermediate.
+        System = #{verify_default_paths => true},
+        FileOnly = System#{cacertfile => filename:join(DataDir, "ca.pem")},
+        ?assertEqual(ok, Connect(Leaf, System)),
+        ?assertEqual(ok, Connect(Chain, System)),
+        lists:foreach(
+            fun(Trust) ->
+                ?assertMatch(
+                    {error, transport_down, #{status := cert_untrusted_root}},
+                    Connect(Leaf, Trust)
+                ),
+                ?assertEqual(ok, Connect(Chain, Trust))
+            end,
+            [#{}, FileOnly]
+        )
+    end).
+
+connect_to_chain_listener(Peer, Opts, ClientOpts) ->
+    Port = peer:call(Peer, ?MODULE, start_chain_listener, [Opts]),
+    try
+        case quicer:connect("localhost", Port, ClientOpts, 3000) of
+            {ok, Conn} -> quicer:close_connection(Conn);
+            Error -> Error
+        end
+    after
+        ok = peer:call(Peer, quicer, terminate_listener, [chain_listener])
+    end.
+
+start_chain_listener(Opts) ->
+    Options = {Opts#{conn_acceptors => 1}, #{conn_callback => example_server_connection}, #{}},
+    {ok, Pid} = quicer:spawn_listener(chain_listener, 0, Options),
+    {ok, Listener} = quicer_listener:get_handle(Pid, 3000),
+    {ok, {_, Port}} = quicer:sockname(Listener),
+    Port.
+
+with_default_store(CAFile, Check) ->
+    case os:type() of
+        {unix, linux} ->
+            {ok, Peer, _} = peer:start_link(#{
+                connection => standard_io,
+                env => [{"SSL_CERT_FILE", CAFile}],
+                args => [
+                    "+S",
+                    "2",
+                    "-pa",
+                    filename:join(code:lib_dir(quicer), "ebin"),
+                    filename:join(code:lib_dir(quicer), "test"),
+                    filename:join(code:lib_dir(snabbkaffe), "ebin")
+                ]
+            }),
+            try
+                {ok, _} = peer:call(Peer, application, ensure_all_started, [quicer]),
+                Check(Peer)
+            after
+                peer:stop(Peer)
+            end;
+        _ ->
+            {skip, "SSL_CERT_FILE only controls MsQuic's default trust store on Linux"}
+    end.
+
+check_default_store(DataDir) ->
+    Config = [{data_dir, DataDir}],
+    Strict = maps:remove(cacertfile, maps:from_list(default_listen_opts_client_cert(Config))),
+    SystemClient = default_conn_opts_client_cert(Config, "ca"),
+    PrivateClient = default_conn_opts_bad_client_cert(Config, "ca"),
+    lists:foreach(
+        fun(Opts) ->
+            %% The child VM trusts ca.pem. The listener must explicitly opt in.
+            check_rejected_client_cert(Opts, SystemClient),
+            check_rejected_client_cert(Opts#{verify_default_paths => false}, SystemClient),
+            check_rejected_client_cert(Opts#{custom_verify => true}, SystemClient),
+            System = Opts#{verify_default_paths => true},
+            check_trusted_client_cert(System, SystemClient),
+            check_rejected_client_cert(System, PrivateClient),
+            %% An explicit CA file takes precedence over the default trust store.
+            Private = Opts#{cacertfile => filename:join(DataDir, "other-ca.pem")},
+            check_rejected_client_cert(Private, SystemClient),
+            check_rejected_client_cert(Private#{verify_default_paths => true}, SystemClient),
+            check_trusted_client_cert(Private, PrivateClient)
+        end,
+        [Strict, Strict#{verify => peer, fail_if_no_peer_cert => false}]
+    ).
+
+check_rejected_client_cert(Opts, ClientOpts) ->
+    with_client_cert(Opts, ClientOpts, fun(Server, _) ->
+        ?assertEqual({error, closed}, quicer:handshake(Server))
+    end).
+
+tc_optional_client_cert_bad_chain(Config) ->
+    Opts = maps:from_list([{fail_if_no_peer_cert, false} | default_listen_opts_client_cert(Config)]),
+    ClientOpts = default_conn_opts_bad_client_cert(Config, "ca"),
+    %% Opting into system trust exercises the native trust provider on macOS.
+    NoCA = maps:remove(cacertfile, Opts),
+    Listeners = [
+        LOpts#{custom_verify => CustomVerify}
+     || LOpts <- [Opts, NoCA, NoCA#{verify_default_paths => true}], CustomVerify <- [false, true]
+    ],
+    lists:foreach(
+        fun(ListenerOpts) -> check_rejected_client_cert(ListenerOpts, ClientOpts) end,
+        Listeners
+    ).
+
+tc_required_client_cert_missing(Config) ->
+    Opts = default_listen_opts_client_cert(Config),
+    ClientOpts = default_conn_opts_verify(Config, "ca"),
+    lists:foreach(
+        fun(ListenerOpts) ->
+            with_client_cert(ListenerOpts, ClientOpts, fun(Server, Client) ->
+                ?assertEqual({error, closed}, quicer:handshake(Server)),
+                receive
+                    {quic, transport_shutdown, Client, #{status := Status}} ->
+                        ?assertEqual(required_certificate, Status)
+                after 3000 ->
+                    ct:fail(no_certificate_alert)
+                end
+            end)
+        end,
+        [Opts, [{fail_if_no_peer_cert, true} | Opts], proplists:delete(cacertfile, Opts)]
+    ).
+
+tc_optional_client_cert_custom_verify(Config) ->
+    Opts = (maps:from_list(default_listen_opts_client_cert(Config)))#{
+        verify => peer, fail_if_no_peer_cert => false, custom_verify => true
+    },
+    ClientOpts = default_conn_opts_verify(Config, "ca"),
+    with_client_cert(Opts, ClientOpts, fun(Server, _) ->
+        ?assertEqual({ok, Server, {undefined, []}}, quicer:handshake(Server, #{}, 3000)),
+        ok = quicer:complete_cert_validation(Server, true, ?QUIC_TLS_ALERT_CODE_SUCCESS),
+        receive
+            {quic, connected, Server, _} -> ok
+        after 3000 ->
+            ct:fail(not_connected)
+        end,
+        ?assertEqual({error, no_peercert}, quicer:peercert(Server))
+    end),
+    with_client_cert(Opts, ClientOpts, fun(Server, _) ->
+        ?assertEqual({ok, Server, {undefined, []}}, quicer:handshake(Server)),
+        ok = quicer:complete_cert_validation(
+            Server, false, ?QUIC_TLS_ALERT_CODE_CERTIFICATE_REQUIRED
+        ),
+        receive
+            {quic, connected, Server, _} -> ct:fail(unexpected_connection);
+            {quic, closed, Server, _} -> ok
+        after 3000 ->
+            ct:fail(not_closed)
+        end
+    end),
+    with_client_cert(Opts, default_conn_opts_client_cert(Config, "ca"), fun(Server, _) ->
+        {ok, Server, {Cert, Chain}} = quicer:handshake(Server),
+        ?assert(lists:member(Cert, Chain)),
+        ?assertEqual({ok, Cert}, quicer:peercert(Server)),
+        ok = quicer:complete_cert_validation(Server, true, ?QUIC_TLS_ALERT_CODE_SUCCESS)
+    end).
+
+tc_client_cert_listener_options(Config) ->
+    Opts = maps:from_list(default_listen_opts_client_cert(Config)),
+    NoCA = maps:remove(cacertfile, Opts),
+    ?assertEqual(
+        {error, fail_if_no_peer_cert}, quicer:listen(0, Opts#{fail_if_no_peer_cert => invalid})
+    ),
+    ?assertEqual(
+        {error, verify_default_paths}, quicer:listen(0, NoCA#{verify_default_paths => invalid})
+    ),
+    ?assertEqual(
+        {error, cacertfile},
+        quicer:listen(0, Opts#{verify_default_paths => true, cacertfile => invalid})
+    ),
+    NoVerify = maps:remove(verify, NoCA#{fail_if_no_peer_cert => false}),
+    ClientOpts = default_conn_opts_client_cert(Config, "ca"),
+    lists:foreach(
+        fun(ListenerOpts) ->
+            with_client_cert(ListenerOpts, ClientOpts, fun(Server, _) ->
+                ?assertEqual({ok, Server}, quicer:handshake(Server)),
+                ?assertEqual({error, no_peercert}, quicer:peercert(Server))
+            end)
+        end,
+        [NoVerify, NoVerify#{verify => none}, NoVerify#{verify => verify_none}]
+    ).
+
+tc_optional_client_cert_restart(Config) ->
+    Strict = default_listen_opts_client_cert(Config),
+    Optional = [{fail_if_no_peer_cert, false}, {custom_verify, true} | Strict],
+    ClientOpts = default_conn_opts_verify(Config, "ca"),
+    {ok, Listener} = quicer:listen(0, Strict),
+    try
+        ok = quicer:stop_listener(Listener),
+        ok = quicer:start_listener(Listener, 0, Optional),
+        check_client_cert(Listener, ClientOpts, fun(Server, _) ->
+            ?assertEqual({ok, Server, {undefined, []}}, quicer:handshake(Server)),
+            ok = quicer:complete_cert_validation(Server, true, ?QUIC_TLS_ALERT_CODE_SUCCESS)
+        end),
+        ok = quicer:stop_listener(Listener),
+        ok = quicer:start_listener(Listener, 0, Strict),
+        ?assertEqual({ok, false}, quicer:getopt(Listener, custom_verify)),
+        check_client_cert(Listener, ClientOpts, fun(Server, _) ->
+            ?assertEqual({error, closed}, quicer:handshake(Server))
+        end)
+    after
+        quicer:close_listener(Listener)
+    end.
+
+with_client_cert(ListenerOpts, ClientOpts, Check) ->
+    {ok, Listener} = quicer:listen(0, ListenerOpts),
+    try
+        check_client_cert(Listener, ClientOpts, Check)
+    after
+        quicer:close_listener(Listener)
+    end.
+
+check_client_cert(Listener, ClientOpts, Check) ->
+    {ok, {_, Port}} = quicer:sockname(Listener),
+    {ok, Listener} = quicer:async_accept(Listener, #{}),
+    {ok, Client} = quicer:async_connect("localhost", Port, ClientOpts),
+    try
+        receive
+            {quic, new_conn, Server, _} ->
+                try
+                    Check(Server, Client)
+                after
+                    quicer:close_connection(Server)
+                end
+        after 3000 ->
+            ct:fail(no_new_connection)
+        end
+    after
+        quicer:close_connection(Client)
+    end.
+
 tc_conn_client_cert(Config) ->
     {Pid, Ref} = spawn_monitor(fun() -> run_tc_conn_client_cert(Config) end),
     receive

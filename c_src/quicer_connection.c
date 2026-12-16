@@ -748,16 +748,7 @@ async_connect3(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
       goto Error;
     }
 
-  ERL_NIF_TERM is_custom_verify = ATOM_FALSE;
-  if (enif_get_map_value(env, eoptions, ATOM_CUSTOM_VERIFY, &is_custom_verify)
-      && IS_SAME_TERM(ATOM_TRUE, is_custom_verify))
-    {
-      c_ctx->custom_verify = TRUE;
-    }
-  else
-    {
-      c_ctx->custom_verify = FALSE;
-    }
+  c_ctx->custom_verify = custom_verify_enabled(env, eoptions);
   // Convert eoptions to Configuration
   ERL_NIF_TERM estatus = ClientLoadConfiguration(
       env, &eoptions, Registration, &(c_ctx->config_ctx->Configuration));
@@ -1622,28 +1613,55 @@ handle_connection_event_peer_certificate_received(QuicerConnCTX *c_ctx,
 {
   // Only with QUIC_CREDENTIAL_FLAG_INDICATE_CERTIFICATE_RECEIVED set
   assert(QUIC_CONNECTION_EVENT_PEER_CERTIFICATE_RECEIVED == Event->Type);
-  // Validate against CA certificates using OpenSSL API:s
   X509 *cert = (X509 *)Event->PEER_CERTIFICATE_RECEIVED.Certificate;
   X509_STORE_CTX *chains = Event->PEER_CERTIFICATE_RECEIVED.Chain;
 
-  // Preserve cert in ctx
-  if (c_ctx->peer_cert)
+  // DeferredStatus is only valid when we requested deferred validation.
+  if (c_ctx->config_ctx->allow_no_peer_cert)
     {
-      X509_free(c_ctx->peer_cert);
+      QUIC_STATUS status = Event->PEER_CERTIFICATE_RECEIVED.DeferredStatus;
+      if (status == QUIC_STATUS_CERT_NO_CERT)
+        {
+          cert = NULL;
+        }
+      else if (QUIC_FAILED(status))
+        {
+          // A presented certificate must validate even with custom_verify.
+          return status;
+        }
+      else if (cert
+               && (!chains || X509_STORE_CTX_get_error(chains) != X509_V_OK))
+        {
+          // On macOS MsQuic can record a trust-provider failure on the
+          // X509 context while leaving DeferredStatus at success.
+          return QUIC_STATUS_BAD_CERTIFICATE;
+        }
     }
-  c_ctx->peer_cert = X509_dup(cert);
+  else if (!cert)
+    {
+      return QUIC_STATUS_REQUIRED_CERTIFICATE;
+    }
+
+  X509_free(c_ctx->peer_cert);
+  c_ctx->peer_cert = cert ? X509_dup(cert) : NULL;
+  if (cert && !c_ctx->peer_cert)
+    {
+      return QUIC_STATUS_OUT_OF_MEMORY;
+    }
 
   if (c_ctx->custom_verify)
     {
       ErlNifEnv *env = c_ctx->env;
       ERL_NIF_TERM ConnHandle = enif_make_resource(env, c_ctx);
-      ERL_NIF_TERM DerCert = x509_cert_to_ebinary(env, c_ctx->peer_cert);
+      ERL_NIF_TERM DerCert = cert ? x509_cert_to_ebinary(env, c_ctx->peer_cert)
+                                  : ATOM_UNDEFINED;
+      ERL_NIF_TERM Chain = cert && chains ? x509_ctx_to_cert_chain(env, chains)
+                                          : enif_make_list(env, 0);
 
-      ERL_NIF_TERM report = make_event(
-          env,
-          ATOM_PEER_CERT_RECEIVED,
-          ConnHandle,
-          enif_make_tuple2(env, DerCert, x509_ctx_to_cert_chain(env, chains)));
+      ERL_NIF_TERM report = make_event(env,
+                                       ATOM_PEER_CERT_RECEIVED,
+                                       ConnHandle,
+                                       enif_make_tuple2(env, DerCert, Chain));
 
       if (!enif_send(NULL, &c_ctx->owner->Pid, NULL, report))
         {

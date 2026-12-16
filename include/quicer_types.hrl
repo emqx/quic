@@ -132,6 +132,9 @@
 -type listen_opts() :: #{
     alpn := [alpn()],
     allow_insecure => boolean(),
+    custom_verify => boolean(),
+    fail_if_no_peer_cert => boolean(),
+    verify_default_paths => boolean(),
     quic_registration => reg_handle(),
     conn_acceptors => non_neg_integer(),
     ?TLS_OPTS,
@@ -469,6 +472,7 @@
 %% Der encoded.
 -type cert() :: binary().
 -type cert_and_chain() :: {cert(), cert_chain()}.
+-type peer_cert_info() :: cert_and_chain() | {undefined, []}.
 -type cert_chain() :: [cert()].
 
 %% @doc QUIC Application error code, not protocol error code.

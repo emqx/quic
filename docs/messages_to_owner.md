@@ -218,14 +218,19 @@ This message notifies the connection owner that quic connection is established (
 
 ### Peer Certificate Received
 ```erlang
-{quic, peer_cert_received, connection_handle(), cert_and_chain()}
+{quic, peer_cert_received, connection_handle(), peer_cert_info()}
 ```
 
-With `custom_verify` enabled, Quicer triggers this event when a peer certificate is received. 
-The application uses `cert_and_chain()` for custom verification, then must call 
-`quicer:complete_cert_validation/3` with a positive or negative result and a reason code.
+With `custom_verify` enabled, the owner receives `{DerCert, Chain}` for a
+presented certificate. When a listener uses `verify => verify_peer` (or
+`peer`) and `fail_if_no_peer_cert => false`, the owner receives
+`{undefined, []}` if the client sends no certificate. A certificate that
+fails chain validation is rejected before the owner can accept it.
 
-The `cert_and_chain()` is a two elements tuple:  A peer cert and the cert chain from TLS context.
+The synchronous `quicer:handshake` functions return `{ok, Conn, PeerCertInfo}`
+for this event. In either case, the owner must call
+`quicer:complete_cert_validation(Conn, Accepted, AlertCode)` to continue or
+reject the handshake.
 
 ### Transport Shutdown
 

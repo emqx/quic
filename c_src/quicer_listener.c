@@ -347,11 +347,8 @@ listen2(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
   l_ctx->config_ctx = init_config_ctx();
 
   // Now load server config
-  ret = ServerLoadConfiguration(env,
-                                &options,
-                                Registration,
-                                &l_ctx->config_ctx->Configuration,
-                                &CredConfig);
+  ret = ServerLoadConfiguration(
+      env, &options, Registration, l_ctx->config_ctx, &CredConfig);
   if (!IS_SAME_TERM(ATOM_OK, ret))
     {
       // @TODO unsure 3 elem tuple is the best way to return error
@@ -406,16 +403,7 @@ listen2(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
       = l_ctx->ssl_keylogfile ? strlen(l_ctx->ssl_keylogfile) + 1 : 0;
   CXPLAT_FRE_ASSERT(l_ctx->ssl_keylogfile_len < PATH_MAX);
 
-  ERL_NIF_TERM custom_verify;
-  if (enif_get_map_value(env, options, ATOM_CUSTOM_VERIFY, &custom_verify)
-      && IS_SAME_TERM(custom_verify, ATOM_TRUE))
-    {
-      l_ctx->custom_verify = TRUE;
-    }
-  else
-    {
-      l_ctx->custom_verify = FALSE;
-    }
+  l_ctx->custom_verify = custom_verify_enabled(env, options);
 
   // Start Listener
   Status = MsQuic->ListenerStart(
@@ -578,11 +566,8 @@ start_listener3(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
       goto exit;
     }
 
-  ret = ServerLoadConfiguration(env,
-                                &options,
-                                l_ctx->r_ctx->Registration,
-                                &new_config_ctx->Configuration,
-                                &CredConfig);
+  ret = ServerLoadConfiguration(
+      env, &options, l_ctx->r_ctx->Registration, new_config_ctx, &CredConfig);
   free_certificate(&CredConfig);
 
   if (!IS_SAME_TERM(ret, ATOM_OK))
@@ -617,6 +602,7 @@ start_listener3(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
   l_ctx->is_stopped = FALSE;
 
   l_ctx->config_ctx = new_config_ctx;
+  l_ctx->custom_verify = custom_verify_enabled(env, options);
   // the ongoing handshake will be completed with the old config
   // @TODO We should close config ASAP to make acceptor fail
   put_config_handle(old_config_ctx);

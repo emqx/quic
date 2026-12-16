@@ -32,4 +32,5 @@ limitations under the License.
 #endif
 
 typedef struct QuicerConnCTX QuicerConnCTX;
+typedef struct QuicerConfigCTX QuicerConfigCTX;
 #endif // QUICER_INTERNAL_H_

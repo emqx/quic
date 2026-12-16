@@ -73,8 +73,8 @@
 %% Handle connection handshake done
 %%      callback is suggested to accept new streams @see quicer:accept_stream/3
 
--callback peer_cert_received(connection_handle(), cert_and_chain(), cb_state()) -> cb_ret().
-%% Handle certifcate received from peer for custom cert/certchain verification.
+-callback peer_cert_received(connection_handle(), peer_cert_info(), cb_state()) -> cb_ret().
+%% An optional client certificate is reported as {undefined, []} when absent.
 
 -callback transport_shutdown(connection_handle(), transport_shutdown_props(), cb_state()) ->
     cb_ret().
