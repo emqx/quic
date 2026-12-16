@@ -686,6 +686,10 @@ exit:
     {
       enif_mutex_lock(c_ctx->lock);
       c_ctx->is_startable = FALSE;
+      // Pre-mark shutdown-complete so the SHUTDOWN_COMPLETE handler
+      // suppresses the owner notification: the caller already received
+      // the error return.
+      c_ctx->is_shutdown_complete = TRUE;
       enif_mutex_unlock(c_ctx->lock);
       MsQuic->ConnectionShutdown(
           c_ctx->Connection, QUIC_CONNECTION_SHUTDOWN_FLAG_SILENT, 0);
@@ -961,6 +965,10 @@ Error:
     }
   c_ctx->is_closed = TRUE;
   c_ctx->is_startable = FALSE;
+  // Mark shutdown-complete before calling ConnectionShutdown so the
+  // SHUTDOWN_COMPLETE handler suppresses the owner notification for a
+  // connection that was never successfully started.
+  c_ctx->is_shutdown_complete = TRUE;
   enif_mutex_unlock(c_ctx->lock);
   is_locked = FALSE;
   if (c_ctx->Connection)
@@ -1370,28 +1378,37 @@ handle_connection_event_shutdown_complete(QuicerConnCTX *c_ctx,
   // Close acceptor admission before draining: an admitted accept either
   // enqueues before this point or returns closed.
   enif_mutex_lock(c_ctx->lock);
+  BOOLEAN was_shutdown_complete = c_ctx->is_shutdown_complete;
   c_ctx->is_shutdown_complete = TRUE;
   enif_mutex_unlock(c_ctx->lock);
   TP_CB_3(shutdown_complete,
           (uintptr_t)c_ctx->Connection,
           Event->SHUTDOWN_COMPLETE.AppCloseInProgress);
 
-  ERL_NIF_TERM props_name[] = { ATOM_IS_HANDSHAKE_COMPLETED,
-                                ATOM_IS_PEER_ACKED,
-                                ATOM_IS_APP_CLOSING };
-  ERL_NIF_TERM props_value[]
-      = { ATOM_BOOLEAN(Event->SHUTDOWN_COMPLETE.HandshakeCompleted),
-          ATOM_BOOLEAN(Event->SHUTDOWN_COMPLETE.PeerAcknowledgedShutdown),
-          ATOM_BOOLEAN(Event->SHUTDOWN_COMPLETE.AppCloseInProgress) };
+  ERL_NIF_TERM report = ATOM_UNDEFINED;
+  // Suppress the owner notification if the connection was never successfully
+  // started (e.g., ConnectionStart failed synchronously and the error path
+  // pre-marked is_shutdown_complete). The caller already knows the start
+  // failed; a second {quic, closed, ...} would be a spurious event.
+  if (!was_shutdown_complete)
+    {
+      ERL_NIF_TERM props_name[] = { ATOM_IS_HANDSHAKE_COMPLETED,
+                                    ATOM_IS_PEER_ACKED,
+                                    ATOM_IS_APP_CLOSING };
+      ERL_NIF_TERM props_value[]
+          = { ATOM_BOOLEAN(Event->SHUTDOWN_COMPLETE.HandshakeCompleted),
+              ATOM_BOOLEAN(Event->SHUTDOWN_COMPLETE.PeerAcknowledgedShutdown),
+              ATOM_BOOLEAN(Event->SHUTDOWN_COMPLETE.AppCloseInProgress) };
 
-  ERL_NIF_TERM report = make_event_with_props(env,
-                                              ATOM_CLOSED,
-                                              enif_make_resource(env, c_ctx),
-                                              props_name,
-                                              props_value,
-                                              3);
+      report = make_event_with_props(env,
+                                     ATOM_CLOSED,
+                                     enif_make_resource(env, c_ctx),
+                                     props_name,
+                                     props_value,
+                                     3);
 
-  send_to_conn_owner(c_ctx, report);
+      send_to_conn_owner(c_ctx, report);
+    }
   //
   // Now inform the stream acceptors
   //
