@@ -4,7 +4,7 @@ on: [push, pull_request]
 jobs:
   formatting-check:
     name: Formatting Check
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
     - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
     - name: Run clang-format style check for C/C++/Protobuf programs.
@@ -24,12 +24,12 @@ jobs:
   pre-check:
     name: Pre check
     needs: formatting-check
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
-        # https://builds.hex.pm/builds/otp/ubuntu-22.04/builds.txt
+        # https://builds.hex.pm/builds/otp/ubuntu-24.04/builds.txt
         otp:
           - '27'
         rebar3:
@@ -160,12 +160,12 @@ jobs:
 
   linux-mesh:
     needs: pre-check
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
-        # https://builds.hex.pm/builds/otp/ubuntu-22.04/builds.txt
+        # https://builds.hex.pm/builds/otp/ubuntu-24.04/builds.txt
         otp:
           - '26.2.5.21'
           - '27.3'
