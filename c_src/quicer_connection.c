@@ -589,7 +589,6 @@ open_connectionX(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
   ERL_NIF_TERM res = ERROR_TUPLE_2(ATOM_ERROR_INTERNAL_ERROR);
   QuicerRegistrationCTX *r_ctx = NULL;
   ERL_NIF_TERM options = argc == 1 ? argv[0] : enif_make_new_map(env);
-  BOOLEAN has_call_ref = FALSE;
 
   if (argc == 1)
     {
@@ -634,7 +633,6 @@ open_connectionX(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
       goto exit;
     }
 
-  c_ctx->is_startable = TRUE;
   // Transfer the acquired registration reference to the connection.
   c_ctx->r_ctx = r_ctx;
 
@@ -646,8 +644,6 @@ open_connectionX(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
       goto exit;
     }
 
-  has_call_ref = get_conn_handle(c_ctx);
-  CXPLAT_FRE_ASSERT(has_call_ref);
   Status = MsQuic->ConnectionOpen(r_ctx->Registration,
                                   ClientConnectionCallback,
                                   c_ctx,
@@ -660,48 +656,26 @@ open_connectionX(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
       goto exit;
     }
 
-  if (!IS_SAME_TERM(ATOM_OK,
-                    (res = parse_conn_resume_ticket(env, options, c_ctx))))
+  res = parse_conn_resume_ticket(env, options, c_ctx);
+  if (!IS_SAME_TERM(ATOM_OK, res))
     {
-      goto exit;
-    }
-
-  enif_mutex_lock(c_ctx->lock);
-  if (c_ctx->is_shutdown_complete)
-    {
-      res = ERROR_TUPLE_2(ATOM_CLOSED);
-    }
-  else
-    {
-      CONN_LINK_REGISTRATION(c_ctx, r_ctx);
-      eHandle = enif_make_resource(env, c_ctx);
-      res = SUCCESS(eHandle);
-    }
-  enif_mutex_unlock(c_ctx->lock);
-  put_conn_handle(c_ctx);
-  return res;
-
-exit:
-  if (c_ctx->Connection)
-    {
-      enif_mutex_lock(c_ctx->lock);
-      c_ctx->is_startable = FALSE;
-      // Pre-mark shutdown-complete so the SHUTDOWN_COMPLETE handler
-      // suppresses the owner notification: the caller already received
-      // the error return.
+      // Suppress the close notification for a failed open. SHUTDOWN_COMPLETE
+      // releases the initial reference.
       c_ctx->is_shutdown_complete = TRUE;
-      enif_mutex_unlock(c_ctx->lock);
       MsQuic->ConnectionShutdown(
           c_ctx->Connection, QUIC_CONNECTION_SHUTDOWN_FLAG_SILENT, 0);
+      return res;
     }
-  else
-    {
-      put_conn_handle(c_ctx);
-    }
-  if (has_call_ref)
-    {
-      put_conn_handle(c_ctx);
-    }
+
+  // MsQuic ignores registration shutdown for unstarted clients. Publish last
+  // because get_connections can expose the handle for immediate shutdown.
+  c_ctx->is_startable = TRUE;
+  eHandle = enif_make_resource(env, c_ctx);
+  CONN_LINK_REGISTRATION(c_ctx, r_ctx);
+  return SUCCESS(eHandle);
+
+exit:
+  put_conn_handle(c_ctx);
   return res;
 }
 

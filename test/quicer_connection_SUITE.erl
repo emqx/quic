@@ -179,6 +179,22 @@ tc_open2(Config0) ->
     {ok, H} = quicer_nif:open_connection(Config),
     quicer:close_connection(H).
 
+tc_open_invalid_ticket(_Config) ->
+    {ok, Reg} = quicer:new_registration("failed-open", quic_execution_profile_low_latency),
+    ?assertEqual(
+        {error, invalid_parameter},
+        quicer_nif:open_connection(#{quic_registration => Reg, nst => <<>>})
+    ),
+    ?assertEqual([], quicer:get_connections(Reg)),
+    %% By the time the callback releases the registration, any close event is queued.
+    ?retry(10, 100, ?assertEqual(1, quicer:get_registration_refcnt(Reg))),
+    ok = quicer:close_registration(Reg),
+    receive
+        {quic, closed, _, _} -> ct:fail(unexpected_close)
+    after 0 ->
+        ok
+    end.
+
 tc_conn_reuse_invalid_config(Config) ->
     %% Missing ALPN fails configuration loading after the reuse path locks.
     %% Let the resource be collected when its owner exits, exercising mutex
