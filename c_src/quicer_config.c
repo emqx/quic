@@ -887,11 +887,8 @@ getopt3(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
       if (ATOM_QUIC_PARAM_STREAM_ID == eopt)
         {
           QuicerStreamCTX *s_ctx = q_ctx;
-          // The VM term retains the allocation/mutex, including after native
-          // close. Preserve the API's cached-ID query for closed streams.
-          enif_mutex_lock(s_ctx->lock);
-          uint64_t id = s_ctx->StreamID;
-          enif_mutex_unlock(s_ctx->lock);
+          // The Erlang term keeps the cached ID alive after native close.
+          uint64_t id = __atomic_load_n(&s_ctx->StreamID, __ATOMIC_RELAXED);
           if (id != UNSET_STREAMID)
             {
               return SUCCESS(ETERM_UINT_64(id));

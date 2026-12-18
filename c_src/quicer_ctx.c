@@ -233,7 +233,7 @@ init_s_ctx()
     }
   CxPlatZeroMemory(s_ctx, sizeof(QuicerStreamCTX));
   s_ctx->magic = 0xefefefef; // 4025479151
-  s_ctx->StreamID = UNSET_STREAMID;
+  __atomic_store_n(&s_ctx->StreamID, UNSET_STREAMID, __ATOMIC_RELAXED);
   s_ctx->env = enif_alloc_env();
   s_ctx->imm_env = enif_alloc_env();
   s_ctx->lock = enif_mutex_create("quicer:s_ctx");
@@ -522,16 +522,14 @@ get_conn_config(QuicerConnCTX *c_ctx)
 void
 cache_stream_id(QuicerStreamCTX *s_ctx)
 {
-  // Caller retains a stream reference. GetParam may wait for its worker,
-  // so never pass shared storage or hold the stream mutex across the call.
+  // Peer streams have no START_COMPLETE callback. Query the ID before
+  // delivering the stream to its owner.
   uint64_t id = UNSET_STREAMID;
   uint32_t bufferlen = sizeof(id);
   if (QUIC_SUCCEEDED(MsQuic->GetParam(
           s_ctx->Stream, QUIC_PARAM_STREAM_ID, &bufferlen, &id)))
     {
-      enif_mutex_lock(s_ctx->lock);
-      s_ctx->StreamID = id;
-      enif_mutex_unlock(s_ctx->lock);
+      __atomic_store_n(&s_ctx->StreamID, id, __ATOMIC_RELAXED);
     }
 }
 

@@ -355,15 +355,9 @@ async_start_stream2(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
   // Now we have Stream handle
   res = enif_make_copy(env, s_ctx->eHandle);
 
-  //
-  // Starts the stream. By default, the peer is not notified of
-  // the stream being started until data is sent on the stream.
-  //
-  //
-  // The construction reference spans all callback-visible setup.
-  HQUIC Stream = s_ctx->Stream;
-  Status = MsQuic->StreamStart(Stream, start_flag);
-  cache_stream_id(s_ctx);
+  // By default, the peer learns about the stream on the first send.
+  // START_COMPLETE supplies the ID without waiting for the worker here.
+  Status = MsQuic->StreamStart(s_ctx->Stream, start_flag);
 
   if (QUIC_FAILED(Status))
     {
@@ -1109,11 +1103,11 @@ handle_stream_event_start_complete(QuicerStreamCTX *s_ctx,
   TP_CB_3(peer_start_complete, (uintptr_t)s_ctx->Stream, 0);
   assert(env);
   assert(QUIC_STREAM_EVENT_START_COMPLETE == Event->Type);
-  // The callback already holds the mutex. Cache independently of event
-  // subscription, without a nested lock or a native GetParam call.
+  // Both start_stream and async_csend need the ID even without a subscription.
   if (QUIC_SUCCEEDED(Event->START_COMPLETE.Status))
     {
-      s_ctx->StreamID = Event->START_COMPLETE.ID;
+      __atomic_store_n(
+          &s_ctx->StreamID, Event->START_COMPLETE.ID, __ATOMIC_RELAXED);
     }
   // Only for Local initiated stream
   if (s_ctx->event_mask & QUICER_STREAM_EVENT_MASK_START_COMPLETE)

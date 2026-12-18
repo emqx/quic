@@ -184,6 +184,8 @@ typedef struct QuicerStreamCTX
   uint32_t magic;
   QuicerConnCTX *c_ctx;
   HQUIC Stream;
+  // Set once at stream start. Relaxed atomic access is sufficient because
+  // the ID does not publish any other stream state.
   uint64_t StreamID;
   ACCEPTOR *owner;
   BOOLEAN is_monitored;

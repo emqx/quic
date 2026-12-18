@@ -719,6 +719,16 @@ tc_copy_stream_handle_closed(Config) ->
     ),
     wait_conn_closed(Conn, 1000).
 
+tc_csend_stream_id_after_close(Config) ->
+    {ok, Conn} = quicer_nif:open_connection(maps:from_list(Config)),
+    %% The ID must survive close even without a start_complete subscription.
+    {ok, Stream} = quicer:async_csend(Conn, <<"test">>, [{active, false}], 0),
+    ?assertEqual({ok, 0}, quicer:get_stream_id(Stream)),
+    ok = quicer:async_shutdown_connection(Conn, 0, 0),
+    wait_conn_closed(Stream, 1000),
+    ?assertEqual({ok, 0}, quicer:get_stream_id(Stream)),
+    wait_conn_closed(Conn, 1000).
+
 tc_stream_id_during_start(Config) ->
     Parent = self(),
     Port = select_port(),
