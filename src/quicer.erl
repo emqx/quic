@@ -397,7 +397,14 @@ close_listener(Listener, Timeout) ->
 ) ->
     {ok, connection_handle()}
     | {ok, connection_handle(), cert_and_chain()}
-    | {error, conn_open_error | config_error | conn_start_error | timeout | nst_not_found}
+    | {error,
+        conn_open_error
+        | config_error
+        | conn_start_error
+        | closed
+        | invalid_state
+        | timeout
+        | nst_not_found}
     | {error, transport_down, transport_shutdown_props()}.
 connect(Host, Port, Opts, Timeout) when is_list(Opts) ->
     connect(Host, Port, maps:from_list(Opts), Timeout);
@@ -430,6 +437,10 @@ connect(Host, Port, Opts, Timeout) when is_map(Opts) ->
 %% Initiate New Connection (Client)
 %%
 %% Async variant of connect/4
+%% A handle returned by open_connection/0 can be started once. Reusing a
+%% started handle returns invalid_state; a failed or closed handle returns closed.
+%% A setup failure shuts down the native handle asynchronously. The owner
+%% may still receive its normal closed event after the error is returned.
 %% @see connect/4
 %% @end
 -spec async_connect(
@@ -438,7 +449,7 @@ connect(Host, Port, Opts, Timeout) when is_map(Opts) ->
     conn_opts()
 ) ->
     {ok, connection_handle()}
-    | {error, conn_open_error | config_error | conn_start_error}.
+    | {error, conn_open_error | config_error | conn_start_error | closed | invalid_state}.
 async_connect(Host, Port, Opts) when is_list(Opts) ->
     async_connect(Host, Port, maps:from_list(Opts));
 async_connect(Host, Port, Opts) when is_tuple(Host) ->
@@ -551,7 +562,7 @@ accept(LSock, Opts, Timeout) ->
 
 -spec async_accept(listener_handle(), acceptor_opts()) ->
     {ok, listener_handle()}
-    | {error, badarg | param_error | not_enough_mem | badpid}.
+    | {error, badarg | closed | param_error | not_enough_mem | badpid}.
 async_accept(Listener, Opts) ->
     NewOpts = maps:merge(default_conn_opts(), Opts),
     quicer_nif:async_accept(Listener, NewOpts).
@@ -1260,16 +1271,20 @@ handoff_stream(Stream, NewOwner, HandoffData) ->
     case quicer:getopt(Stream, active) of
         {ok, ActiveN} ->
             ActiveN =/= false andalso quicer:setopt(Stream, active, false),
-            ok = quicer_nif:enable_sig_buffer(Stream),
             Res =
-                case forward_stream_msgs(Stream, NewOwner) of
+                case quicer_nif:enable_sig_buffer(Stream) of
                     ok ->
-                        _ = quicer:controlling_process(Stream, NewOwner),
-                        NewOwner ! {handoff_done, Stream, HandoffData},
-                        ok;
-                    {error, _} = Other ->
-                        _ = quicer_nif:flush_stream_buffered_sigs(Stream),
-                        Other
+                        case forward_stream_msgs(Stream, NewOwner) of
+                            ok ->
+                                _ = quicer:controlling_process(Stream, NewOwner),
+                                NewOwner ! {handoff_done, Stream, HandoffData},
+                                ok;
+                            {error, _} = Other ->
+                                _ = quicer_nif:flush_stream_buffered_sigs(Stream),
+                                Other
+                        end;
+                    {error, _} = Error ->
+                        Error
                 end,
             ActiveN =/= false andalso quicer:setopt(Stream, active, ActiveN),
             Res;

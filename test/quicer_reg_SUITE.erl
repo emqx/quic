@@ -208,13 +208,13 @@ tc_close_with_opened_conn(_Config) ->
     Name = atom_to_list(?FUNCTION_NAME),
     Profile = quic_execution_profile_low_latency,
     {ok, Reg} = quicer:new_registration(Name, Profile),
-    %% @NOTE This is a hack to make sure the connection is abled to be closed
-    %%       which is triggered by the registration close
-    spawn(fun() ->
-        {ok, Conn} = quicer:open_connection(#{quic_registration => Reg}),
-        quicer:connect("localhost", 5060, [{alpn, ["sample"]}, {handle, Conn}], 1000)
-    end),
-    _ = quicer:shutdown_registration(Reg),
+    {ok, Conn} = quicer_nif:open_connection(#{quic_registration => Reg}),
+    ok = quicer:shutdown_registration(Reg),
+    %% GetParam waits for the worker to process the registration shutdown.
+    %% An unstarted client still owns its registration until explicitly closed.
+    ?assertMatch({ok, _}, quicer:getopt(Conn, share_udp_binding)),
+    ?assertEqual([Conn], quicer:get_connections(Reg)),
+    ok = quicer:close_connection(Conn),
     ?assertEqual(ok, quicer:close_registration(Reg)).
 
 tc_close_global_reg(_Config) ->

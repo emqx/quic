@@ -300,6 +300,7 @@ async_start_stream2(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
     }
 
   QuicerStreamCTX *s_ctx = init_s_ctx();
+  BOOLEAN has_call_ref = FALSE;
 
   if (!s_ctx)
     {
@@ -332,6 +333,14 @@ async_start_stream2(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
       goto ErrorExit;
     }
 
+  s_ctx->eHandle = enif_make_resource(s_ctx->imm_env, s_ctx);
+  has_call_ref = get_stream_handle(s_ctx);
+  CXPLAT_FRE_ASSERT(has_call_ref);
+  s_ctx->is_monitored = 0
+                        == enif_monitor_process(
+                            env, s_ctx, &s_ctx->owner->Pid, &s_ctx->owner_mon);
+  CXPLAT_FRE_ASSERT(s_ctx->is_monitored);
+
   Status = MsQuic->StreamOpen(c_ctx->Connection,
                               open_flag,
                               ClientStreamCallback,
@@ -344,46 +353,32 @@ async_start_stream2(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
       goto ErrorExit;
     }
   // Now we have Stream handle
-  s_ctx->eHandle = enif_make_resource(s_ctx->imm_env, s_ctx);
   res = enif_make_copy(env, s_ctx->eHandle);
 
-  //
-  // Starts the stream. By default, the peer is not notified of
-  // the stream being started until data is sent on the stream.
-  //
-  //
-  // We need to take a refcnt to avoid handle get closed as the StreamStart
-  // may trigger callback in another thread.
-  if (!LOCAL_REFCNT(get_stream_handle(s_ctx)))
-    {
-      res = ERROR_TUPLE_2(ATOM_CLOSED);
-      goto ErrorExit;
-    }
-  HQUIC Stream = s_ctx->Stream;
-  Status = MsQuic->StreamStart(Stream, start_flag);
-  cache_stream_id(s_ctx);
-  LOCAL_REFCNT(put_stream_handle(s_ctx));
+  // By default, the peer learns about the stream on the first send.
+  // START_COMPLETE supplies the ID without waiting for the worker here.
+  Status = MsQuic->StreamStart(s_ctx->Stream, start_flag);
 
   if (QUIC_FAILED(Status))
     {
-      // revert the enif_make_resource...
-      enif_release_resource(s_ctx);
       res = ERROR_TUPLE_3(ATOM_STREAM_START_ERROR, ATOM_STATUS(Status));
       goto ErrorExit;
     }
 
-  int mon_res = enif_monitor_process(
-      env, s_ctx, &s_ctx->owner->Pid, &s_ctx->owner_mon);
-  CXPLAT_FRE_ASSERT(mon_res == 0);
   // NOTE: Set is_closed to FALSE (s_ctx->is_closed = FALSE;)
   // must be done in the worker callback (for
   // QUICER_STREAM_EVENT_MASK_START_COMPLETE) to avoid race cond.
+  LOCAL_REFCNT(put_stream_handle(s_ctx));
   return SUCCESS(res);
 
 ErrorExit:
   s_ctx->is_closed = TRUE;
   // destruct as no return to the NIF caller
   DESTRUCT_REFCNT(put_stream_handle(s_ctx));
+  if (has_call_ref)
+    {
+      put_stream_handle(s_ctx);
+    }
   return res;
 }
 
@@ -431,9 +426,23 @@ async_accept_stream2(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
       return ERROR_TUPLE_2(ATOM_PARAM_ERROR);
     }
 
-  AcceptorEnqueue(c_ctx->acceptor_queue, acceptor);
-  ERL_NIF_TERM connectionHandle = enif_make_resource(env, c_ctx);
-  return SUCCESS(connectionHandle);
+  if (!get_conn_handle(c_ctx))
+    {
+      AcceptorDestroy(acceptor);
+      return ERROR_TUPLE_2(ATOM_CLOSED);
+    }
+  ERL_NIF_TERM result = ERROR_TUPLE_2(ATOM_CLOSED);
+  enif_mutex_lock(c_ctx->lock);
+  if (!c_ctx->is_shutdown_complete)
+    {
+      AcceptorEnqueue(c_ctx->acceptor_queue, acceptor);
+      acceptor = NULL;
+      result = SUCCESS(enif_make_resource(env, c_ctx));
+    }
+  enif_mutex_unlock(c_ctx->lock);
+  AcceptorDestroy(acceptor);
+  put_conn_handle(c_ctx);
+  return result;
 }
 
 ERL_NIF_TERM
@@ -493,6 +502,7 @@ csend4(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
 
   // Allocate s_ctx
   QuicerStreamCTX *s_ctx = init_s_ctx();
+  BOOLEAN has_call_ref = FALSE;
   if (!s_ctx)
     {
       put_conn_handle(c_ctx);
@@ -559,6 +569,14 @@ csend4(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
 
   ErlNifBinary *bin = &send_ctx->bin;
 
+  s_ctx->eHandle = enif_make_resource(s_ctx->imm_env, s_ctx);
+  has_call_ref = get_stream_handle(s_ctx);
+  CXPLAT_FRE_ASSERT(has_call_ref);
+  s_ctx->is_monitored = 0
+                        == enif_monitor_process(
+                            env, s_ctx, &s_ctx->owner->Pid, &s_ctx->owner_mon);
+  CXPLAT_FRE_ASSERT(s_ctx->is_monitored);
+
   // Open stream
   if (QUIC_FAILED(Status = MsQuic->StreamOpen(c_ctx->Connection,
                                               open_flag,
@@ -572,7 +590,6 @@ csend4(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
       goto ErrorExit;
     }
   // Now we have Stream handle
-  s_ctx->eHandle = enif_make_resource(s_ctx->imm_env, s_ctx);
 
   ebin = enif_make_copy(send_ctx->env, ebin);
 
@@ -615,12 +632,17 @@ csend4(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
     }
 
   enif_mutex_unlock(s_ctx->lock);
+  put_stream_handle(s_ctx);
   return res;
 
 ErrorExit:
   destroy_send_ctx(send_ctx);
   s_ctx->is_closed = TRUE;
   DESTRUCT_REFCNT(put_stream_handle(s_ctx));
+  if (has_call_ref)
+    {
+      put_stream_handle(s_ctx);
+    }
   return res;
 }
 
@@ -739,8 +761,6 @@ recv2(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
       return ERROR_TUPLE_2(ATOM_BADARG);
     }
 
-  TP_NIF_3(start, (uintptr_t)s_ctx->Stream, size_req);
-
   // Hold a handle ref: chain buffers point into msquic recv chunks that
   // are freed by StreamClose.
   if (!LOCAL_REFCNT(get_stream_handle(s_ctx)))
@@ -750,6 +770,7 @@ recv2(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
 
   enif_mutex_lock(s_ctx->lock);
 
+  TP_NIF_3(start, (uintptr_t)s_ctx->Stream, size_req);
   if (ACCEPTOR_RECV_MODE_PASSIVE != s_ctx->owner->active)
     {
       res = ERROR_TUPLE_2(ATOM_EINVAL);
@@ -1082,6 +1103,12 @@ handle_stream_event_start_complete(QuicerStreamCTX *s_ctx,
   TP_CB_3(peer_start_complete, (uintptr_t)s_ctx->Stream, 0);
   assert(env);
   assert(QUIC_STREAM_EVENT_START_COMPLETE == Event->Type);
+  // Both start_stream and async_csend need the ID even without a subscription.
+  if (QUIC_SUCCEEDED(Event->START_COMPLETE.Status))
+    {
+      __atomic_store_n(
+          &s_ctx->StreamID, Event->START_COMPLETE.ID, __ATOMIC_RELAXED);
+    }
   // Only for Local initiated stream
   if (s_ctx->event_mask & QUICER_STREAM_EVENT_MASK_START_COMPLETE)
     {
@@ -1091,7 +1118,6 @@ handle_stream_event_start_complete(QuicerStreamCTX *s_ctx,
           = { atom_status(env, Event->START_COMPLETE.Status),
               enif_make_uint64(env, Event->START_COMPLETE.ID),
               ATOM_BOOLEAN(Event->START_COMPLETE.PeerAccepted) };
-      cache_stream_id(s_ctx);
       report = make_event_with_props(env,
                                      ATOM_START_COMPLETE,
                                      enif_make_copy(env, s_ctx->eHandle),
@@ -1280,7 +1306,13 @@ get_stream_rid1(ErlNifEnv *env, int args, const ERL_NIF_TERM argv[])
       return ERROR_TUPLE_2(ATOM_BADARG);
     }
 
-  return SUCCESS(enif_make_ulong(env, (unsigned long)s_ctx->Stream));
+  unsigned long rid = 0;
+  if (get_stream_handle(s_ctx))
+    {
+      rid = (unsigned long)s_ctx->Stream;
+      put_stream_handle(s_ctx);
+    }
+  return SUCCESS(enif_make_ulong(env, rid));
 }
 
 // Deliver all pinned chain data to the owner as one active-mode data
@@ -1361,6 +1393,10 @@ signal_or_buffer(QuicerStreamCTX *s_ctx,
     {
       ErlNifEnv *q_env = s_ctx->sig_queue->env;
       OWNER_SIGNAL *sig = OwnerSignalAlloc();
+      if (!sig)
+        {
+          return FALSE;
+        }
       sig->msg = enif_make_copy(q_env, msg);
       sig->orig_owner = enif_make_pid(q_env, owner_pid);
       OwnerSignalEnqueue(s_ctx->sig_queue, sig);
@@ -1413,7 +1449,16 @@ mock_buffer_sig(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
       return ERROR_TUPLE_2(ATOM_BAD_PID);
     }
 
+  if (!get_stream_handle(s_ctx))
+    {
+      return ERROR_TUPLE_2(ATOM_CLOSED);
+    }
   enif_mutex_lock(s_ctx->lock);
+  if (s_ctx->is_shutdown_complete)
+    {
+      res = ERROR_TUPLE_2(ATOM_CLOSED);
+      goto Exit;
+    }
   if (!s_ctx->sig_queue)
     {
       res = ERROR_TUPLE_2(ATOM_NONE);
@@ -1426,6 +1471,7 @@ mock_buffer_sig(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
     }
 Exit:
   enif_mutex_unlock(s_ctx->lock);
+  put_stream_handle(s_ctx);
   return res;
 }
 
@@ -1441,12 +1487,21 @@ flush_stream_buffered_sigs(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
     {
       return ERROR_TUPLE_2(ATOM_BADARG);
     }
+  if (!get_stream_handle(s_ctx))
+    {
+      return ERROR_TUPLE_2(ATOM_CLOSED);
+    }
   enif_mutex_lock(s_ctx->lock);
-  if (!flush_sig_buffer(env, s_ctx))
+  if (s_ctx->is_shutdown_complete)
+    {
+      res = ERROR_TUPLE_2(ATOM_CLOSED);
+    }
+  else if (!flush_sig_buffer(env, s_ctx))
     {
       res = ERROR_TUPLE_2(ATOM_NONE);
     }
   enif_mutex_unlock(s_ctx->lock);
+  put_stream_handle(s_ctx);
   return res;
 }
 
@@ -1468,14 +1523,30 @@ enable_sig_buffer(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
       return ERROR_TUPLE_2(ATOM_BADARG);
     }
 
-  enif_mutex_lock(s_ctx->lock);
-  if (!s_ctx->sig_queue)
+  if (!get_stream_handle(s_ctx))
     {
-      s_ctx->owner->active = ACCEPTOR_RECV_MODE_PASSIVE;
+      return ERROR_TUPLE_2(ATOM_CLOSED);
+    }
+  enif_mutex_lock(s_ctx->lock);
+  if (s_ctx->is_shutdown_complete)
+    {
+      res = ERROR_TUPLE_2(ATOM_CLOSED);
+    }
+  else if (!s_ctx->sig_queue)
+    {
       s_ctx->sig_queue = OwnerSignalQueueNew();
-      OwnerSignalQueueInit(s_ctx->sig_queue);
+      if (s_ctx->sig_queue)
+        {
+          OwnerSignalQueueInit(s_ctx->sig_queue);
+          s_ctx->owner->active = ACCEPTOR_RECV_MODE_PASSIVE;
+        }
+      else
+        {
+          res = ERROR_TUPLE_2(ATOM_ERROR_NOT_ENOUGH_MEMORY);
+        }
     }
   enif_mutex_unlock(s_ctx->lock);
+  put_stream_handle(s_ctx);
 
   return res;
 }
