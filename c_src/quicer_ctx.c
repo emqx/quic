@@ -511,7 +511,7 @@ get_conn_config(QuicerConnCTX *c_ctx)
 {
   enif_mutex_lock(c_ctx->lock);
   QuicerConfigCTX *config = c_ctx->config_ctx;
-  if (!config || !config->Configuration || !get_config_handle(config))
+  if (config && !config->Configuration)
     {
       config = NULL;
     }

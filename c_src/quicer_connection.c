@@ -1163,10 +1163,8 @@ continue_connection_handshake(QuicerConnCTX *c_ctx)
     {
       return QUIC_STATUS_INVALID_STATE;
     }
-  QUIC_STATUS Status = MsQuic->ConnectionSetConfiguration(
-      c_ctx->Connection, config->Configuration);
-  put_config_handle(config);
-  return Status;
+  return MsQuic->ConnectionSetConfiguration(c_ctx->Connection,
+                                            config->Configuration);
 }
 
 ERL_NIF_TERM

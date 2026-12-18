@@ -271,8 +271,9 @@ BOOLEAN get_reg_handle(QuicerRegistrationCTX *r_ctx);
 
 void put_config_handle(QuicerConfigCTX *config_ctx);
 BOOLEAN get_config_handle(QuicerConfigCTX *config_ctx);
-// Caller retains the connection (directly or through a stream). Returns a
-// separate configuration reference, or NULL before configuration is ready.
+// Returns a borrowed configuration, or NULL before it is ready. The connection
+// keeps it until final release. Retain the connection directly or through a
+// stream for the entire use of the returned pointer.
 QuicerConfigCTX *get_conn_config(QuicerConnCTX *c_ctx);
 
 void cache_stream_id(QuicerStreamCTX *s_ctx);

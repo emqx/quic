@@ -1358,7 +1358,6 @@ get_stream_opt(ErlNifEnv *env,
         }
       res = get_level_param(
           env, s_ctx->Stream, config->Configuration, optname, elevel);
-      put_config_handle(config);
       goto Exit;
     }
   else if (ATOM_QUIC_PARAM_STREAM_ID == optname)
@@ -1480,7 +1479,6 @@ set_stream_opt(ErlNifEnv *env,
         }
       res = set_level_param(
           env, s_ctx->Stream, config->Configuration, optname, optval, elevel);
-      put_config_handle(config);
       goto Exit;
     }
 
@@ -1557,7 +1555,6 @@ get_connection_opt(ErlNifEnv *env,
         }
       res = get_level_param(
           env, c_ctx->Connection, config->Configuration, optname, elevel);
-      put_config_handle(config);
       goto Exit;
     }
   else if (IS_SAME_TERM(optname, ATOM_CUSTOM_VERIFY))
@@ -1760,7 +1757,6 @@ set_connection_opt(ErlNifEnv *env,
                             optname,
                             optval,
                             elevel);
-      put_config_handle(config);
       goto Exit;
     }
   else if (IS_SAME_TERM(optname, ATOM_CUSTOM_VERIFY))
