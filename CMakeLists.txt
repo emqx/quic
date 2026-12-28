@@ -222,7 +222,7 @@ endif()
 target_compile_options(quicer_static PUBLIC "-ggdb3")
 
 if (DEFINED ENV{QUICER_TEST_COVER})
-  add_compile_options("-fprofile-arcs" "-ftest-coverage")
+  add_compile_options("-fprofile-arcs" "-ftest-coverage" "-fprofile-update=atomic")
   add_link_options("-fprofile-arcs" "-lgcov")
 endif()
 

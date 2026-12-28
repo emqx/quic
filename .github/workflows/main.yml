@@ -4,7 +4,7 @@ on: [push, pull_request]
 jobs:
   formatting-check:
     name: Formatting Check
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
     - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
     - name: Run clang-format style check for C/C++/Protobuf programs.
@@ -24,12 +24,12 @@ jobs:
   pre-check:
     name: Pre check
     needs: formatting-check
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
-        # https://builds.hex.pm/builds/otp/ubuntu-22.04/builds.txt
+        # https://builds.hex.pm/builds/otp/ubuntu-24.04/builds.txt
         otp:
           - '27'
         rebar3:
@@ -51,8 +51,8 @@ jobs:
         run: |
           echo "github ref: ${{ github.event.ref }}"
           echo "github ref: ${{ github.ref }}"
-          sudo sysctl -w kernel.core_pattern=core
-          ulimit -c unlimited
+          sudo sysctl -w kernel.core_pattern=core || echo "::warning::Could not set kernel.core_pattern"
+          ulimit -Sc "$(ulimit -Hc)" || echo "::warning::Could not set the core dump size limit"
           export CMAKE_BUILD_TYPE=Debug
           export QUICER_TLS_VER=quictls
           make ci
@@ -61,13 +61,14 @@ jobs:
         if: failure()
         run: |
           set -x
-          which gdb || sudo apt install gdb
-          corefile=$(find _build/test -name core)
+          test -d _build/test || exit 0
+          corefile=$(find _build/test -type f \( -name core -o -name 'core.[0-9]*' \) -print -quit)
           if [ -n "$corefile" ]; then
-          echo "found corefile: $corefile";
-          gdb -ex bt $(erl -noshell -eval 'io:format(code:root_dir()),halt()')/erts-*/bin/beam.smp "${corefile}"
+            which gdb || sudo apt install gdb
+            echo "found corefile: $corefile"
+            gdb -ex bt $(erl -noshell -eval 'io:format(code:root_dir()),halt()')/erts-*/bin/beam.smp "${corefile}"
           else
-          echo "No coredump found"
+            echo "No coredump found"
           fi
 
       - name: Archive CT Logs
@@ -135,7 +136,7 @@ jobs:
           wget https://github.com/erlang/rebar3/releases/download/${{ matrix.rebar3 }}/rebar3
           sudo mv rebar3 /usr/local/bin/ && sudo chmod +x /usr/local/bin/rebar3
           erl -eval 'erlang:display(erlang:system_info(system_version)),halt()'
-          ulimit -c unlimited
+          ulimit -Sc "$(ulimit -Hc)" || echo "::warning::Could not set the core dump size limit"
           # run sudo for getting coredump
           sudo -E make ci
 
@@ -160,12 +161,12 @@ jobs:
 
   linux-mesh:
     needs: pre-check
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
-        # https://builds.hex.pm/builds/otp/ubuntu-22.04/builds.txt
+        # https://builds.hex.pm/builds/otp/ubuntu-24.04/builds.txt
         otp:
           - '26.2.5.21'
           - '27.3'
@@ -203,8 +204,8 @@ jobs:
         run: |
           echo "github ref: ${{ github.event.ref }}"
           echo "github ref: ${{ github.ref }}"
-          sudo sysctl -w kernel.core_pattern=core
-          ulimit -c unlimited
+          sudo sysctl -w kernel.core_pattern=core || echo "::warning::Could not set kernel.core_pattern"
+          ulimit -Sc "$(ulimit -Hc)" || echo "::warning::Could not set the core dump size limit"
           export CMAKE_BUILD_TYPE
           export QUICER_TLS_VER
           export QUIC_ENABLE_LOGGING
@@ -237,10 +238,11 @@ jobs:
         if: failure()
         run: |
           set -x
-          which gdb || sudo apt install gdb
-          corefile=$(find _build/test -name core.*)
+          test -d _build/test || exit 0
+          corefile=$(find _build/test -type f \( -name core -o -name 'core.[0-9]*' \) -print -quit)
           if [ -n "$corefile" ]; then
-            echo "found corefile: $corefile";
+            which gdb || sudo apt install gdb
+            echo "found corefile: $corefile"
             gdb -ex bt $(erl -noshell -eval 'io:format(code:root_dir()),halt()')/erts-*/bin/beam.smp "${corefile}"
           else
             echo "No coredump found"

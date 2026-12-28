@@ -97,12 +97,19 @@ deinit_l_ctx(QuicerListenerCTX *l_ctx)
 void
 destroy_l_ctx(QuicerListenerCTX *l_ctx)
 {
-
+  enif_mutex_lock(l_ctx->lock);
   if (l_ctx->is_monitored)
     {
-      enif_demonitor_process(l_ctx->env, l_ctx, &l_ctx->owner_mon);
+      enif_demonitor_process(NULL, l_ctx, &l_ctx->owner_mon);
       l_ctx->is_monitored = FALSE;
     }
+  enif_mutex_unlock(l_ctx->lock);
+  // Native close has drained callbacks; no admitted operation remains.
+  AcceptorQueueDestroy(l_ctx->acceptor_queue);
+  l_ctx->acceptor_queue = NULL;
+  CXPLAT_FREE(l_ctx->ssl_keylogfile, QUICER_TRACE);
+  l_ctx->ssl_keylogfile = NULL;
+  enif_clear_env(l_ctx->env);
   enif_release_resource(l_ctx);
 }
 
@@ -169,12 +176,27 @@ destroy_c_ctx(QuicerConnCTX *c_ctx)
 {
   // Since enif_release_resource is async call,
   // we should demon the owner now!
+  enif_mutex_lock(c_ctx->lock);
   if (c_ctx->is_monitored)
     {
-      enif_demonitor_process(c_ctx->env, c_ctx, &c_ctx->owner_mon);
+      enif_demonitor_process(NULL, c_ctx, &c_ctx->owner_mon);
       c_ctx->is_monitored = FALSE;
     }
-
+  enif_mutex_unlock(c_ctx->lock);
+  // The final native reference owns these fields exclusively, and
+  // ConnectionClose has stopped MsQuic's writes to TlsSecrets. Keep only
+  // metadata needed by closed-term queries until VM GC.
+  CXPLAT_FREE(c_ctx->TlsSecrets, QUICER_TLS_SECRETS);
+  c_ctx->TlsSecrets = NULL;
+  CXPLAT_FREE(c_ctx->ResumptionTicket, QUICER_RESUME_TICKET);
+  c_ctx->ResumptionTicket = NULL;
+  CXPLAT_FREE(c_ctx->ssl_keylogfile, QUICER_TRACE);
+  c_ctx->ssl_keylogfile = NULL;
+  X509_free(c_ctx->peer_cert);
+  c_ctx->peer_cert = NULL;
+  AcceptorQueueDestroy(c_ctx->acceptor_queue);
+  c_ctx->acceptor_queue = NULL;
+  enif_clear_env(c_ctx->env);
   enif_release_resource(c_ctx);
 }
 
@@ -211,7 +233,7 @@ init_s_ctx()
     }
   CxPlatZeroMemory(s_ctx, sizeof(QuicerStreamCTX));
   s_ctx->magic = 0xefefefef; // 4025479151
-  s_ctx->StreamID = UNSET_STREAMID;
+  __atomic_store_n(&s_ctx->StreamID, UNSET_STREAMID, __ATOMIC_RELAXED);
   s_ctx->env = enif_alloc_env();
   s_ctx->imm_env = enif_alloc_env();
   s_ctx->lock = enif_mutex_create("quicer:s_ctx");
@@ -263,7 +285,18 @@ stream_recv_chain_free(QuicerStreamCTX *s_ctx)
 void
 destroy_s_ctx(QuicerStreamCTX *s_ctx)
 {
+  enif_mutex_lock(s_ctx->lock);
+  if (s_ctx->is_monitored)
+    {
+      enif_demonitor_process(NULL, s_ctx, &s_ctx->owner_mon);
+      s_ctx->is_monitored = FALSE;
+    }
+  enif_mutex_unlock(s_ctx->lock);
+  stream_recv_chain_free(s_ctx);
+  cleanup_owner_signals(s_ctx);
+  enif_clear_env(s_ctx->env);
   enif_free_env(s_ctx->imm_env);
+  s_ctx->imm_env = NULL;
   enif_release_resource(s_ctx);
 }
 
@@ -394,13 +427,13 @@ put_listener_handle(QuicerListenerCTX *l_ctx)
       CXPLAT_DBG_ASSERT(l_ctx->is_closed);
       QuicerRegistrationCTX *r_ctx = l_ctx->r_ctx;
       HQUIC Listener = l_ctx->Listener;
-      l_ctx->Listener = NULL;
-      CXPLAT_DBG_ASSERT(l_ctx->is_closed);
-      l_ctx->is_closed = TRUE;
-      l_ctx->r_ctx = NULL;
 
-      // Close listener handle
+      // Listener callbacks do not own wrapper references. Keep their native
+      // handle, parent and configuration intact until ListenerClose drains
+      // callbacks. Clearing them before this wait races an in-flight accept.
       MsQuic->ListenerClose(Listener);
+      l_ctx->Listener = NULL;
+      l_ctx->r_ctx = NULL;
 
       // Deref config_ctx as it has shared ownership.
       if (l_ctx->config_ctx)
@@ -473,14 +506,30 @@ get_config_handle(QuicerConfigCTX *config_ctx)
   return CxPlatRefIncrementNonZero(&config_ctx->ref_count, 1);
 }
 
+QuicerConfigCTX *
+get_conn_config(QuicerConnCTX *c_ctx)
+{
+  enif_mutex_lock(c_ctx->lock);
+  QuicerConfigCTX *config = c_ctx->config_ctx;
+  if (config && !config->Configuration)
+    {
+      config = NULL;
+    }
+  enif_mutex_unlock(c_ctx->lock);
+  return config;
+}
+
 void
 cache_stream_id(QuicerStreamCTX *s_ctx)
 {
-  uint32_t bufferlen = sizeof(s_ctx->StreamID);
-  if (QUIC_FAILED(MsQuic->GetParam(
-          s_ctx->Stream, QUIC_PARAM_STREAM_ID, &bufferlen, &s_ctx->StreamID)))
+  // Peer streams have no START_COMPLETE callback. Query the ID before
+  // delivering the stream to its owner.
+  uint64_t id = UNSET_STREAMID;
+  uint32_t bufferlen = sizeof(id);
+  if (QUIC_SUCCEEDED(MsQuic->GetParam(
+          s_ctx->Stream, QUIC_PARAM_STREAM_ID, &bufferlen, &id)))
     {
-      s_ctx->StreamID = UNSET_STREAMID;
+      __atomic_store_n(&s_ctx->StreamID, id, __ATOMIC_RELAXED);
     }
 }
 
@@ -513,6 +562,13 @@ copy_stream_handle(ErlNifEnv *env,
       return enif_make_badarg(env);
     }
   assert(ctx != NULL);
-  enif_make_copy(ctx->env, ctx->eHandle);
+  if (!get_stream_handle(ctx))
+    {
+      return ERROR_TUPLE_2(ATOM_CLOSED);
+    }
+  // eHandle lives in immutable imm_env, retained by the native pin. Copy into
+  // the calling process's environment, never the mutable callback environment.
+  enif_make_copy(env, ctx->eHandle);
+  put_stream_handle(ctx);
   return ATOM_OK;
 }

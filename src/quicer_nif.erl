@@ -295,7 +295,7 @@ async_connect(_Host, _Port, _Opts) ->
 
 -spec async_accept(listener_handle(), acceptor_opts()) ->
     {ok, listener_handle()}
-    | {error, badarg | param_error | not_enough_mem | badpid}.
+    | {error, badarg | closed | param_error | not_enough_mem | badpid}.
 async_accept(_Listener, _Opts) ->
     erlang:nif_error(nif_library_not_loaded).
 
@@ -315,7 +315,7 @@ async_shutdown_connection(_Conn, _Flags, _ErrorCode) ->
 
 -spec async_accept_stream(connection_handle(), stream_opts()) ->
     {ok, connection_handle()}
-    | {error, badarg | internal_error | bad_pid | owner_dead}.
+    | {error, badarg | closed | internal_error | bad_pid | owner_dead}.
 async_accept_stream(_Conn, _Opts) ->
     erlang:nif_error(nif_library_not_loaded).
 
@@ -455,13 +455,14 @@ count_reg_conns() ->
 count_reg_conns(_RegHandle) ->
     erlang:nif_error(nif_library_not_loaded).
 
--spec copy_stream_handle(stream_handle()) -> {ok, stream_handle()} | {error, badarg}.
+%% Diagnostic copy exercise; retains the historical ok result for live streams.
+-spec copy_stream_handle(stream_handle()) -> ok | {error, closed}.
 copy_stream_handle(_H) ->
     erlang:nif_error(nif_library_not_loaded).
 
 %% @doc enable signal buffering, used in stream handoff.
 %% * not exposed API.
--spec enable_sig_buffer(stream_handle()) -> ok.
+-spec enable_sig_buffer(stream_handle()) -> ok | {error, badarg | closed | not_enough_mem}.
 enable_sig_buffer(_H) ->
     erlang:nif_error(nif_library_not_loaded).
 
@@ -469,7 +470,7 @@ enable_sig_buffer(_H) ->
 %% * not exposed API.
 %% also @see quicer:controlling_process/2
 %% @end
--spec flush_stream_buffered_sigs(stream_handle()) -> ok | {error, badarg | none}.
+-spec flush_stream_buffered_sigs(stream_handle()) -> ok | {error, badarg | closed | none}.
 flush_stream_buffered_sigs(_H) ->
     erlang:nif_error(nif_library_not_loaded).
 
@@ -477,7 +478,7 @@ flush_stream_buffered_sigs(_H) ->
 %%      for testing sig_buffer
 %% @end
 -spec mock_buffer_sig(stream_handle(), OrigOwner :: pid(), term()) ->
-    ok | {error, false | none | bad_pid | bad_arg}.
+    ok | {error, false | none | closed | bad_pid | badarg}.
 mock_buffer_sig(_StreamHandle, _OrigOwner, _Msg) ->
     erlang:nif_error(nif_library_not_loaded).
 

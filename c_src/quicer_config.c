@@ -884,10 +884,15 @@ getopt3(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
     }
   else if (enif_get_resource(env, ctx, ctx_stream_t, &q_ctx))
     {
-      if (ATOM_QUIC_PARAM_STREAM_ID == eopt
-          && ((QuicerStreamCTX *)q_ctx)->StreamID != UNSET_STREAMID)
+      if (ATOM_QUIC_PARAM_STREAM_ID == eopt)
         {
-          return SUCCESS(ETERM_UINT_64(((QuicerStreamCTX *)q_ctx)->StreamID));
+          QuicerStreamCTX *s_ctx = q_ctx;
+          // The Erlang term keeps the cached ID alive after native close.
+          uint64_t id = __atomic_load_n(&s_ctx->StreamID, __ATOMIC_RELAXED);
+          if (id != UNSET_STREAMID)
+            {
+              return SUCCESS(ETERM_UINT_64(id));
+            }
         }
       if (!LOCAL_REFCNT(get_stream_handle(q_ctx)))
         {
@@ -1343,11 +1348,13 @@ get_stream_opt(ErlNifEnv *env,
 
   if (!IS_SAME_TERM(ATOM_FALSE, elevel))
     {
-      res = get_level_param(env,
-                            s_ctx->Stream,
-                            s_ctx->c_ctx->config_ctx->Configuration,
-                            optname,
-                            elevel);
+      QuicerConfigCTX *config = get_conn_config(s_ctx->c_ctx);
+      if (!config)
+        {
+          goto Exit;
+        }
+      res = get_level_param(
+          env, s_ctx->Stream, config->Configuration, optname, elevel);
       goto Exit;
     }
   else if (ATOM_QUIC_PARAM_STREAM_ID == optname)
@@ -1364,6 +1371,7 @@ get_stream_opt(ErlNifEnv *env,
     }
   else if (ATOM_QUIC_STREAM_OPTS_ACTIVE == optname)
     {
+      enif_mutex_lock(s_ctx->lock);
       switch (s_ctx->owner->active)
         {
         case ACCEPTOR_RECV_MODE_PASSIVE:
@@ -1379,6 +1387,7 @@ get_stream_opt(ErlNifEnv *env,
           res = SUCCESS(ATOM_TRUE);
           break;
         }
+      enif_mutex_unlock(s_ctx->lock);
       goto Exit;
     }
   else if (ATOM_QUIC_PARAM_STREAM_0RTT_LENGTH == optname)
@@ -1460,12 +1469,13 @@ set_stream_opt(ErlNifEnv *env,
 
   if (!IS_SAME_TERM(ATOM_FALSE, elevel))
     {
-      res = set_level_param(env,
-                            s_ctx->Stream,
-                            s_ctx->c_ctx->config_ctx->Configuration,
-                            optname,
-                            optval,
-                            elevel);
+      QuicerConfigCTX *config = get_conn_config(s_ctx->c_ctx);
+      if (!config)
+        {
+          goto Exit;
+        }
+      res = set_level_param(
+          env, s_ctx->Stream, config->Configuration, optname, optval, elevel);
       goto Exit;
     }
 
@@ -1535,20 +1545,21 @@ get_connection_opt(ErlNifEnv *env,
 
   if (!IS_SAME_TERM(ATOM_FALSE, elevel))
     {
-      if (!c_ctx->config_ctx)
+      QuicerConfigCTX *config = get_conn_config(c_ctx);
+      if (!config)
         {
           goto Exit;
         }
-      res = get_level_param(env,
-                            c_ctx->Connection,
-                            c_ctx->config_ctx->Configuration,
-                            optname,
-                            elevel);
+      res = get_level_param(
+          env, c_ctx->Connection, config->Configuration, optname, elevel);
       goto Exit;
     }
   else if (IS_SAME_TERM(optname, ATOM_CUSTOM_VERIFY))
     {
-      return SUCCESS(c_ctx->custom_verify == TRUE ? ATOM_TRUE : ATOM_FALSE);
+      enif_mutex_lock(c_ctx->lock);
+      res = SUCCESS(ATOM_BOOLEAN(c_ctx->custom_verify));
+      enif_mutex_unlock(c_ctx->lock);
+      return res;
     }
   else if (IS_SAME_TERM(optname, ATOM_QUIC_PARAM_CONN_QUIC_VERSION))
     {
@@ -1732,13 +1743,14 @@ set_connection_opt(ErlNifEnv *env,
 
   if (!IS_SAME_TERM(ATOM_FALSE, elevel))
     {
-      if (!c_ctx->config_ctx)
+      QuicerConfigCTX *config = get_conn_config(c_ctx);
+      if (!config)
         {
           goto Exit;
         }
       res = set_level_param(env,
                             c_ctx->Connection,
-                            c_ctx->config_ctx->Configuration,
+                            config->Configuration,
                             optname,
                             optval,
                             elevel);
@@ -1746,7 +1758,9 @@ set_connection_opt(ErlNifEnv *env,
     }
   else if (IS_SAME_TERM(optname, ATOM_CUSTOM_VERIFY))
     {
+      enif_mutex_lock(c_ctx->lock);
       c_ctx->custom_verify = IS_SAME_TERM(optval, ATOM_TRUE);
+      enif_mutex_unlock(c_ctx->lock);
       res = ATOM_OK;
       goto Exit;
     }
@@ -2072,28 +2086,36 @@ get_listener_opt(ErlNifEnv *env,
       return ERROR_TUPLE_2(ATOM_BADARG);
     }
 
+  enif_mutex_lock(l_ctx->lock);
   if (l_ctx->is_closed)
     {
+      enif_mutex_unlock(l_ctx->lock);
       return ERROR_TUPLE_2(ATOM_CLOSED);
     }
-  get_listener_handle(l_ctx);
 
   if (!IS_SAME_TERM(ATOM_FALSE, elevel))
     {
-      res = get_level_param(env,
-                            l_ctx->Listener,
-                            l_ctx->config_ctx->Configuration,
-                            optname,
-                            elevel);
-      goto Exit;
+      QuicerConfigCTX *config = l_ctx->config_ctx;
+      BOOLEAN retained = config && get_config_handle(config);
+      enif_mutex_unlock(l_ctx->lock);
+      if (!retained)
+        {
+          return res;
+        }
+      res = get_level_param(
+          env, l_ctx->Listener, config->Configuration, optname, elevel);
+      put_config_handle(config);
+      return res;
     }
-
   else if (IS_SAME_TERM(optname, ATOM_CUSTOM_VERIFY))
     {
       res = SUCCESS(l_ctx->custom_verify == TRUE ? ATOM_TRUE : ATOM_FALSE);
-      goto Exit;
+      enif_mutex_unlock(l_ctx->lock);
+      return res;
     }
-  else if (IS_SAME_TERM(optname, ATOM_QUIC_PARAM_LISTENER_LOCAL_ADDRESS))
+  enif_mutex_unlock(l_ctx->lock);
+
+  if (IS_SAME_TERM(optname, ATOM_QUIC_PARAM_LISTENER_LOCAL_ADDRESS))
     {
 
       Param = QUIC_PARAM_LISTENER_LOCAL_ADDRESS;
@@ -2143,7 +2165,6 @@ get_listener_opt(ErlNifEnv *env,
       res = ERROR_TUPLE_2(ATOM_STATUS(status));
     }
 Exit:
-  put_listener_handle(l_ctx);
   return res;
 }
 

@@ -126,7 +126,7 @@ handle_dgram_state_changed_event(QuicerConnCTX *c_ctx,
                                               props_value,
                                               2);
 
-  enif_send(NULL, &(c_ctx->owner->Pid), NULL, report);
+  send_to_conn_owner(c_ctx, report);
 }
 
 void
@@ -181,7 +181,7 @@ handle_dgram_recv_event(QuicerConnCTX *c_ctx, QUIC_CONNECTION_EVENT *Event)
           bin,
           ConnHandle,
           enif_make_uint(env, Event->DATAGRAM_RECEIVED.Flags));
-      enif_send(NULL, &c_ctx->owner->Pid, NULL, report);
+      send_to_conn_owner(c_ctx, report);
     }
 }
 

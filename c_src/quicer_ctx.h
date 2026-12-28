@@ -54,12 +54,19 @@ limitations under the License.
   do                                                                          \
     {                                                                         \
       enif_mutex_lock(RCTX->lock);                                            \
+      CXPLAT_DBG_ASSERT(CTX->r_ctx == RCTX);                                  \
       CxPlatListInsertTail(&RCTX->LISTNAME, &CTX->RegistrationLink);          \
       enif_mutex_unlock(RCTX->lock);                                          \
-      CTX->r_ctx = RCTX;                                                      \
     }                                                                         \
   while (0)
 
+// Lifetime/lock discipline: acquire a native reference before using native
+// fields or locking mutable state. Release potentially final references after
+// unlocking context/registration mutexes. Enumeration pins under the registry
+// mutex and puts outside it. Blocking connection/stream GetParam/SetParam must
+// run without context locks (native-worker inline calls are the exception).
+// Queued Start/Send/Shutdown/Receive calls do not wait for callbacks; never
+// request inline shutdown while holding a context mutex.
 #define LOCAL_REFCNT(XX) XX
 #define DESTRUCT_REFCNT(XX) XX
 #define CALLBACK_DESTRUCT_REFCNT(XX) DESTRUCT_REFCNT(XX)
@@ -133,12 +140,21 @@ typedef struct QuicerConnCTX
   ErlNifMonitor owner_mon;
   ErlNifEnv *env;
   ErlNifMutex *lock;
+  // Pointer publication/detachment uses lock. Only serialized connection
+  // callbacks read TLS contents (written by the same native worker).
   QUIC_TLS_SECRETS *TlsSecrets;
+  // Callback-private until final native release; no NIF reads this buffer.
   QUIC_BUFFER *ResumptionTicket;
-  // Connection handle closed flag
-  // false means the handle is invalid
+  // TRUE before start and after setup failure/shutdown. This alone does not
+  // distinguish an unstarted handle from one that must never be restarted.
   BOOLEAN is_closed;
   BOOLEAN custom_verify;
+  // Protected by lock after publication. Only open_connection makes a
+  // context startable; a start attempt or shutdown consumes it permanently.
+  BOOLEAN is_startable;
+  // Unlike is_closed (also true before start), records completed shutdown.
+  // Protected by lock; lets setup detect shutdown during ConnectionOpen.
+  BOOLEAN is_shutdown_complete;
   // track lifetime of Connection handle
   CXPLAT_REF_COUNT ref_count;
   uint32_t event_mask;
@@ -168,6 +184,8 @@ typedef struct QuicerStreamCTX
   uint32_t magic;
   QuicerConnCTX *c_ctx;
   HQUIC Stream;
+  // Set once at stream start. Relaxed atomic access is sufficient because
+  // the ID does not publish any other stream state.
   uint64_t StreamID;
   ACCEPTOR *owner;
   BOOLEAN is_monitored;
@@ -255,6 +273,10 @@ BOOLEAN get_reg_handle(QuicerRegistrationCTX *r_ctx);
 
 void put_config_handle(QuicerConfigCTX *config_ctx);
 BOOLEAN get_config_handle(QuicerConfigCTX *config_ctx);
+// Returns a borrowed configuration, or NULL before it is ready. The connection
+// keeps it until final release. Retain the connection directly or through a
+// stream for the entire use of the returned pointer.
+QuicerConfigCTX *get_conn_config(QuicerConnCTX *c_ctx);
 
 void cache_stream_id(QuicerStreamCTX *s_ctx);
 

@@ -413,9 +413,14 @@ set_conn_sslkeylogfile(QuicerConnCTX *c_ctx, char *keylogfile)
               QuicStatusToString(Status));
     }
 
-  // @TODO: check if old ssl_keylogfile/TlsSecrets is set, free it?
+  // Startup is one-shot. Only pointer publication is locked: SetParam must
+  // never wait for a callback while holding the context mutex. MsQuic retains
+  // the TLS buffer until native close; logging may detach only the filename.
+  enif_mutex_lock(c_ctx->lock);
+  CXPLAT_DBG_ASSERT(!c_ctx->TlsSecrets && !c_ctx->ssl_keylogfile);
   c_ctx->TlsSecrets = TlsSecrets;
   c_ctx->ssl_keylogfile = keylogfile;
+  enif_mutex_unlock(c_ctx->lock);
 }
 
 /*

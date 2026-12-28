@@ -179,6 +179,22 @@ tc_open2(Config0) ->
     {ok, H} = quicer_nif:open_connection(Config),
     quicer:close_connection(H).
 
+tc_open_invalid_ticket(_Config) ->
+    {ok, Reg} = quicer:new_registration("failed-open", quic_execution_profile_low_latency),
+    ?assertEqual(
+        {error, invalid_parameter},
+        quicer_nif:open_connection(#{quic_registration => Reg, nst => <<>>})
+    ),
+    ?assertEqual([], quicer:get_connections(Reg)),
+    %% By the time the callback releases the registration, any close event is queued.
+    ?retry(10, 100, ?assertEqual(1, quicer:get_registration_refcnt(Reg))),
+    ok = quicer:close_registration(Reg),
+    receive
+        {quic, closed, _, _} -> ct:fail(unexpected_close)
+    after 0 ->
+        ok
+    end.
+
 tc_conn_reuse_invalid_config(Config) ->
     %% Missing ALPN fails configuration loading after the reuse path locks.
     %% Let the resource be collected when its owner exits, exercising mutex
@@ -189,6 +205,7 @@ tc_conn_reuse_invalid_config(Config) ->
             {error, alpn},
             quicer_nif:async_connect("localhost", 443, #{handle => Conn})
         ),
+        wait_conn_closed(Conn, 1000),
         ?assertEqual({error, closed}, quicer:controlling_process(Conn, self()))
     end),
     ensure_server_exit_normal(Ref),
@@ -202,6 +219,468 @@ tc_conn_new_invalid_config(Config) ->
         quicer_nif:async_connect("localhost", 443, maps:from_list(Config))
     ).
 
+tc_conn_invalid_start_options(Config) ->
+    %% GIVEN: The client has valid connection options.
+    Opts = maps:from_list(default_conn_opts(Config)),
+    %% WHEN: The client supplies an oversized hostname or an invalid handle.
+    %% THEN: async_connect rejects the argument before starting a connection.
+    ?assertEqual({error, badarg}, quicer:async_connect(lists:duplicate(256, $a), 443, Opts)),
+    ?assertEqual(
+        {error, param_error}, quicer:async_connect("localhost", 443, Opts#{handle => make_ref()})
+    ),
+    lists:foreach(
+        fun({Key, Reason}) ->
+            %% GIVEN: The client has already opened a native connection.
+            {ok, Conn} = quicer_nif:open_connection(Opts),
+            %% WHEN: The client starts it with an invalid encryption option or event mask.
+            %% These checks run on opposite sides of the mutex acquisition in async_connect.
+            ?assertEqual(
+                {error, Reason},
+                quicer:async_connect("localhost", 443, Opts#{handle => Conn, Key => invalid})
+            ),
+            %% THEN: The native handle is released and the owner PID remains available.
+            wait_conn_closed(Conn, 1000),
+            ?assertEqual({ok, 0}, quicer:get_conn_rid(Conn)),
+            ?assertEqual({ok, self()}, quicer:get_conn_owner(Conn))
+        end,
+        [{disable_1rtt_encryption, badarg}, {quic_event_mask, quic_event_mask}]
+    ).
+
+tc_conn_invalid_shutdown(Config) ->
+    %% GIVEN: The client holds an open connection.
+    {ok, Conn} = quicer_nif:open_connection(maps:from_list(Config)),
+    try
+        %% WHEN: The client requests shutdown with negative flags or an error code of -1.
+        ?assertEqual({error, badarg}, quicer:async_shutdown_connection(Conn, -1, 0)),
+        ?assertEqual({error, badarg}, quicer:async_shutdown_connection(Conn, 0, -1)),
+        %% THEN: Both requests return badarg and the native handle remains valid.
+        ?assertMatch({ok, Id} when Id =/= 0, quicer:get_conn_rid(Conn))
+    after
+        ok = quicer:close_connection(Conn)
+    end.
+
+tc_conn_reuse_closed(Config) ->
+    {ok, Conn} = quicer_nif:open_connection(maps:from_list(Config)),
+    ok = quicer:close_connection(Conn),
+    wait_conn_closed(Conn, 1000),
+    ?assertEqual(
+        {error, closed},
+        quicer:async_connect("localhost", 443, [{handle, Conn} | default_conn_opts(Config)])
+    ).
+
+tc_conn_reuse_concurrent_start(Config) ->
+    run_conn_reuse_start(Config, true).
+
+tc_conn_reuse_started(Config) ->
+    run_conn_reuse_start(Config, false).
+
+run_conn_reuse_start(Config, Reuse) ->
+    Port = select_port(),
+    Parent = self(),
+    {Server, ServerRef} = spawn_monitor(fun() -> simple_conn_server(Parent, Config, Port) end),
+    receive
+        listener_ready -> ok
+    after 1000 ->
+        ct:fail(listener_timeout)
+    end,
+    Conn =
+        case Reuse of
+            true ->
+                {ok, Opened} = quicer_nif:open_connection(maps:from_list(Config)),
+                Results = run_start_race(
+                    lists:duplicate(4, fun() ->
+                        quicer:async_connect("localhost", Port, [
+                            {handle, Opened} | default_conn_opts(Config)
+                        ])
+                    end)
+                ),
+                ?assertEqual(1, length([ok || {ok, C} <- Results, C =:= Opened])),
+                ?assertEqual(3, length([ok || {error, invalid_state} <- Results])),
+                Opened;
+            false ->
+                {ok, Fresh} = quicer:async_connect("localhost", Port, default_conn_opts(Config)),
+                Fresh
+        end,
+    receive
+        {quic, connected, Conn, _} -> ok
+    after 5000 ->
+        ct:fail(connect_timeout)
+    end,
+    %% Rejecting a second start must not replace configuration or tear down
+    %% the successful connection, including when it was freshly allocated.
+    ?assertEqual(
+        {error, invalid_state},
+        quicer:async_connect("localhost", Port, [{handle, Conn} | default_conn_opts(Config)])
+    ),
+    ?assertEqual({ok, self()}, quicer:get_conn_owner(Conn)),
+    ?assertMatch({ok, _}, quicer:sockname(Conn)),
+    ok = quicer:close_connection(Conn),
+    Server ! done,
+    ensure_server_exit_normal(ServerRef).
+
+tc_conn_reuse_concurrent_failure(Config) ->
+    {ok, Conn} = quicer_nif:open_connection(maps:from_list(Config)),
+    Results = run_start_race(
+        lists:duplicate(4, fun() ->
+            quicer_nif:async_connect("localhost", 443, #{handle => Conn})
+        end)
+    ),
+    ?assertEqual(1, length([ok || {error, alpn} <- Results])),
+    ?assertEqual(3, length([ok || {error, closed} <- Results])),
+    wait_conn_closed(Conn, 1000).
+
+tc_conn_start_failure_with_stream(Config) ->
+    {ok, Conn} = quicer_nif:open_connection(maps:from_list(Config)),
+    {ok, Stream} = quicer:start_stream(Conn, [{active, false}]),
+    %% Port zero forces synchronous ConnectionStart failure. The stream
+    %% keeps its parent alive until shutdown, so failure must preserve both
+    %% the native handle and owner rather than clearing/freeing them.
+    ?assertEqual(
+        {error, conn_start_error},
+        quicer:async_connect("localhost", 0, [{handle, Conn} | default_conn_opts(Config)])
+    ),
+    ?assertEqual({ok, self()}, quicer:get_conn_owner(Conn)),
+    ?assertEqual(
+        {error, closed},
+        quicer:async_connect("localhost", 443, [{handle, Conn} | default_conn_opts(Config)])
+    ),
+    wait_conn_closed(Stream, 1000),
+    wait_conn_closed(Conn, 1000).
+
+tc_conn_new_start_failure(_Config) ->
+    {ok, Reg} = quicer:new_registration("failed-start", quic_execution_profile_low_latency),
+    ?assertEqual(
+        {error, conn_start_error},
+        quicer:async_connect("localhost", 0, [{quic_registration, Reg} | default_conn_opts()])
+    ),
+    ?retry(10, 100, ?assertEqual(0, quicer:count_reg_conns(Reg))),
+    ?retry(10, 100, ?assertEqual(1, quicer:get_registration_refcnt(Reg))),
+    ok = quicer:close_registration(Reg).
+
+tc_conn_start_shutdown(Config) ->
+    %% GIVEN: The client queues shutdown on a connection it has yet to start.
+    Path = filename:join(?config(priv_dir, Config), "start-shutdown.keys"),
+    {ok, Conn} = quicer_nif:open_connection(maps:from_list(Config)),
+    Opts = [{handle, Conn}, {sslkeylogfile, Path} | default_conn_opts(Config)],
+    ok = quicer:async_shutdown_connection(Conn, 0, 0),
+    %% WHEN: The client immediately tries to start the same connection.
+    %% Setting the key log path calls SetParam with the mutex released,
+    %% allowing shutdown to complete before async_connect takes the lock again.
+    Start = quicer:async_connect("127.0.0.1", 443, Opts),
+    %% THEN: Startup fails and the native handle is eventually released.
+    ?assert(lists:member(Start, [{error, closed}, {error, conn_start_error}])),
+    wait_conn_closed(Conn, 1000),
+    ?assertEqual({ok, 0}, quicer:get_conn_rid(Conn)).
+
+tc_conn_start_registration_shutdown(_Config) ->
+    lists:foreach(
+        fun(_) ->
+            {ok, Reg} = quicer:new_registration(
+                "start-shutdown", quic_execution_profile_low_latency
+            ),
+            {ok, Conn} = quicer_nif:open_connection(#{quic_registration => Reg}),
+            [StartResult, ok] = run_start_race([
+                fun() ->
+                    quicer:async_connect("127.0.0.1", 443, [
+                        {handle, Conn} | default_conn_opts()
+                    ])
+                end,
+                fun() -> quicer:shutdown_registration(Reg) end
+            ]),
+            ?assert(
+                lists:member(StartResult, [{ok, Conn}, {error, closed}, {error, conn_start_error}])
+            ),
+            wait_conn_closed(Conn, 1000),
+            ?assertEqual(
+                {error, closed},
+                quicer:async_connect("localhost", 443, [{handle, Conn} | default_conn_opts()])
+            ),
+            ?retry(10, 100, ?assertEqual(0, quicer:count_reg_conns(Reg))),
+            ?retry(10, 100, ?assertEqual(1, quicer:get_registration_refcnt(Reg))),
+            ok = quicer:close_registration(Reg)
+        end,
+        lists:seq(1, 20)
+    ).
+
+run_start_race(Funs) ->
+    Parent = self(),
+    Workers = [
+        spawn_monitor(fun() ->
+            receive
+                go -> Parent ! {start_result, self(), Fun()}
+            end
+        end)
+     || Fun <- Funs
+    ],
+    lists:foreach(fun({Pid, _}) -> Pid ! go end, Workers),
+    lists:map(
+        fun({Pid, Ref}) ->
+            Result =
+                receive
+                    {start_result, Pid, R} -> R;
+                    {'DOWN', Ref, process, Pid, Reason} -> ct:fail({race_worker_failed, Reason})
+                after 5000 ->
+                    ct:fail(start_timeout)
+                end,
+            ensure_server_exit_normal(Ref),
+            Result
+        end,
+        Workers
+    ).
+
+tc_stream_construction_shutdown(_Config) ->
+    {ok, Reg} = quicer:new_registration("stream-construction", quic_execution_profile_low_latency),
+    lists:foreach(
+        fun(Kind) ->
+            lists:foreach(
+                fun(_) ->
+                    {ok, Conn} = quicer_nif:open_connection(#{quic_registration => Reg}),
+                    [Result, ok] = run_start_race([
+                        fun() ->
+                            case Kind of
+                                start -> quicer:start_stream(Conn, [{active, false}]);
+                                send -> quicer:async_csend(Conn, <<"test">>, [{active, false}], 0)
+                            end
+                        end,
+                        fun() -> quicer:async_shutdown_connection(Conn, 0, 0) end
+                    ]),
+                    case Result of
+                        {ok, Stream} ->
+                            wait_conn_closed(Stream, 1000);
+                        {error, closed} ->
+                            ok;
+                        {error, Reason, _} ->
+                            ?assert(
+                                lists:member(Reason, [
+                                    stm_open_error, stm_start_error, stm_send_error
+                                ])
+                            )
+                    end,
+                    wait_conn_closed(Conn, 1000)
+                end,
+                lists:seq(1, 20)
+            )
+        end,
+        [start, send]
+    ),
+    ?retry(10, 100, ?assertEqual(0, quicer:count_reg_conns(Reg))),
+    ?retry(10, 100, ?assertEqual(1, quicer:get_registration_refcnt(Reg))),
+    ok = quicer:close_registration(Reg).
+
+tc_open_registration_shutdown(_Config) ->
+    lists:foreach(
+        fun(_) ->
+            {ok, Reg} = quicer:new_registration(
+                "open-shutdown", quic_execution_profile_low_latency
+            ),
+            [Result, ok] = run_start_race([
+                fun() -> quicer_nif:open_connection(#{quic_registration => Reg}) end,
+                fun() -> quicer:shutdown_registration(Reg) end
+            ]),
+            case Result of
+                {ok, Conn} ->
+                    quicer:async_shutdown_connection(Conn, 0, 0),
+                    wait_conn_closed(Conn, 1000);
+                {error, Reason} ->
+                    ?assert(lists:member(Reason, [closed, invalid_state, aborted]))
+            end,
+            ?retry(10, 100, ?assertEqual(0, quicer:count_reg_conns(Reg))),
+            ?retry(10, 100, ?assertEqual(1, quicer:get_registration_refcnt(Reg))),
+            ok = quicer:close_registration(Reg)
+        end,
+        lists:seq(1, 20)
+    ).
+
+tc_conn_enumeration_ready(_Config) ->
+    {ok, Reg} = quicer:new_registration("enumeration", quic_execution_profile_low_latency),
+    {Pid, Ref} = spawn_monitor(fun() ->
+        lists:foreach(
+            fun(_) ->
+                {ok, Conn} = quicer_nif:open_connection(#{quic_registration => Reg}),
+                quicer:close_connection(Conn),
+                wait_conn_closed(Conn, 1000)
+            end,
+            lists:seq(1, 100)
+        )
+    end),
+    check_enumerated_owners(Reg, Pid, Ref),
+    ?retry(10, 100, ?assertEqual(0, quicer:count_reg_conns(Reg))),
+    ?retry(10, 100, ?assertEqual(1, quicer:get_registration_refcnt(Reg))),
+    ok = quicer:close_registration(Reg).
+
+tc_conn_peer_address_changed(Config) ->
+    %% GIVEN: The client connects through a UDP relay on the loopback interface.
+    {ok, Listener} = quicer:listen(0, default_listen_opts(Config)),
+    {ok, {_, Port}} = quicer:sockname(Listener),
+    Parent = self(),
+    Relay = spawn_link(fun() -> udp_relay(Parent, Port) end),
+    try
+        RelayPort =
+            receive
+                {Relay, ready, P} -> P
+            after 5000 -> ct:fail(relay_timeout)
+            end,
+        {Client, Server} = connect_to_listener(Listener, RelayPort, default_conn_opts(Config)),
+        {ok, Server} = quicer:handshake(Server),
+        ?assertEqual({ok, {{127, 0, 0, 1}, RelayPort}}, quicer:peername(Server)),
+        %% WHEN: The relay switches source ports and the client sends data.
+        Relay ! rebind,
+        NewPort =
+            receive
+                {Relay, rebound, P1} -> P1
+            after 5000 -> ct:fail(rebind_timeout)
+            end,
+        {ok, _} = quicer:async_csend(Client, <<"ping">>, [{active, true}], ?QUIC_SEND_FLAG_START),
+        %% THEN: The server's peer_address_changed event and peername agree on the new port.
+        receive
+            {quic, peer_address_changed, Server, Address} ->
+                ?assertEqual("127.0.0.1:" ++ integer_to_list(NewPort), Address)
+        after 5000 -> ct:fail(peer_address_change_timeout)
+        end,
+        ?assertEqual({ok, {{127, 0, 0, 1}, NewPort}}, quicer:peername(Server)),
+        ok = quicer:close_connection(Client),
+        wait_conn_closed(Server, 1000)
+    after
+        Relay ! stop,
+        ok = quicer:close_listener(Listener)
+    end.
+
+tc_conn_mask_streams_available(Config) ->
+    %% GIVEN: The client masks streams_available notifications.
+    {ok, Listener} = quicer:listen(0, default_listen_opts(Config)),
+    {ok, {_, Port}} = quicer:sockname(Listener),
+    try
+        Opts = [
+            {quic_event_mask, ?QUICER_CONNECTION_EVENT_MASK_NO_STREAMS_AVAILABLE}
+            | default_conn_opts(Config)
+        ],
+        {Client, Server} = connect_to_listener(Listener, Port, Opts),
+        %% WHEN: The handshake gives the client credit to open bidirectional streams.
+        {ok, Server} = quicer:handshake(Server),
+        ?assertMatch({ok, N} when N > 0, quicer:getopt(Client, local_bidi_stream_count)),
+        ok = quicer:close_connection(Client),
+        %% THEN: The client's mailbox contains no streams_available event after close.
+        receive
+            {quic, streams_available, Client, _} -> ct:fail(unexpected_streams_available)
+        after 0 -> ok
+        end,
+        wait_conn_closed(Server, 1000)
+    after
+        ok = quicer:close_listener(Listener)
+    end.
+
+tc_conn_retry_handshake(Config) ->
+    %% GIVEN: The server has accepted a connection and the handshake is pending.
+    {ok, Listener} = quicer:listen(0, default_listen_opts(Config)),
+    {ok, {_, Port}} = quicer:sockname(Listener),
+    try
+        {Client, Server} = connect_to_listener(Listener, Port, default_conn_opts(Config)),
+        %% WHEN: The server passes the wrong handle or invalid options to async_handshake.
+        ?assertEqual({error, badarg}, quicer:get_conn_rid(Listener)),
+        ?assertEqual({error, badarg}, quicer:async_handshake(Listener)),
+        ?assertEqual({error, param_error}, quicer:async_handshake(Server, invalid)),
+        ?assertEqual({error, badarg}, quicer:async_handshake(Server, #{active => invalid})),
+        %% The maximum ACK delay allowed by QUIC is 2^14 - 1 milliseconds.
+        ?assertEqual(
+            {error, invalid_parameter}, quicer:async_handshake(Server, #{max_ack_delay_ms => 16384})
+        ),
+        %% THEN: The same connection can still complete the handshake with valid options.
+        {ok, Server} = quicer:handshake(Server),
+        ok = quicer:close_connection(Client),
+        wait_conn_closed(Server, 1000)
+    after
+        ok = quicer:close_listener(Listener)
+    end.
+
+tc_conn_dead_acceptor(Config) ->
+    Reg = proplists:get_value(quic_registration, Config, global),
+    {ok, Listener} = quicer:listen(0, default_listen_opts(Config)),
+    {ok, {_, Port}} = quicer:sockname(Listener),
+    try
+        %% GIVEN: The listener's only acceptor exits while queued.
+        {_, Ref} = spawn_monitor(fun() -> {ok, Listener} = quicer:async_accept(Listener, #{}) end),
+        ensure_server_exit_normal(Ref),
+        %% WHEN: A client connects to the listener.
+        %% THEN: The client gets connection_refused and no connection remains registered.
+        ?assertMatch(
+            {error, transport_down, #{status := connection_refused}},
+            quicer:connect("127.0.0.1", Port, default_conn_opts(Config), 5000)
+        ),
+        ?retry(10, 100, ?assertEqual([], quicer:get_connections(Reg)))
+    after
+        ok = quicer:close_listener(Listener)
+    end,
+    ?retry(10, 100, ?assertEqual(1, quicer:get_registration_refcnt(Reg))),
+    ?assertEqual({error, closed}, quicer:sockname(Listener)).
+
+tc_peer_stream_owner_exit(Config) ->
+    Parent = self(),
+    Port = select_port(),
+    {ok, Listener} = quicer:listen(Port, default_listen_opts(Config)),
+    {Client, ClientRef} = spawn_monitor(fun() ->
+        {ok, Conn} = quicer:connect("localhost", Port, default_conn_opts(Config), 5000),
+        receive
+            go -> ok
+        end,
+        {ok, Stream} = quicer:start_stream(Conn, [{active, false}]),
+        {ok, 4} = quicer:async_send(Stream, <<"test">>),
+        receive
+            done -> quicer:close_connection(Conn)
+        after 5000 -> ct:fail(client_timeout)
+        end
+    end),
+    {ok, Conn} = quicer:accept(Listener, [], 5000),
+    {ok, Conn} = quicer:handshake(Conn),
+    {Owner, OwnerRef} = spawn_monitor(fun() ->
+        {ok, Conn} = quicer:async_accept_stream(Conn, [{active, false}]),
+        Parent ! {acceptor_ready, self()},
+        receive
+            {quic, new_stream, Stream, _} -> Parent ! {forwarded_stream, Stream}
+        after 5000 -> ct:fail(stream_timeout)
+        end
+    end),
+    receive
+        {acceptor_ready, Owner} -> Client ! go
+    after 1000 -> ct:fail(acceptor_timeout)
+    end,
+    Stream =
+        receive
+            {forwarded_stream, S} -> S
+        after 5000 -> ct:fail(forward_timeout)
+        end,
+    ensure_server_exit_normal(OwnerRef),
+    wait_conn_closed(Stream, 1000),
+    quicer:close_connection(Conn),
+    quicer:close_listener(Listener),
+    Client ! done,
+    ensure_server_exit_normal(ClientRef).
+
+check_enumerated_owners(Reg, Pid, Ref) ->
+    receive
+        {'DOWN', Ref, process, Pid, normal} -> ok;
+        {'DOWN', Ref, process, Pid, Reason} -> ct:fail({construction_failed, Reason})
+    after 0 ->
+        lists:foreach(
+            fun(Conn) ->
+                ?assertEqual({ok, Pid}, quicer:get_conn_owner(Conn))
+            end,
+            quicer:get_connections(Reg)
+        ),
+        timer:sleep(1),
+        check_enumerated_owners(Reg, Pid, Ref)
+    end.
+
+wait_conn_closed(_Conn, 0) ->
+    ct:fail(connection_not_closed);
+wait_conn_closed(Conn, Attempts) ->
+    case quicer:peercert(Conn) of
+        {error, closed} ->
+            ok;
+        _ ->
+            timer:sleep(1),
+            wait_conn_closed(Conn, Attempts - 1)
+    end.
+
 tc_dgram_closed_releases_payload(Config) ->
     {ok, Conn} = quicer_nif:open_connection(maps:from_list(Config)),
     %% Configuration failure closes the native handle without a network peer.
@@ -209,6 +688,7 @@ tc_dgram_closed_releases_payload(Config) ->
         {error, alpn},
         quicer_nif:async_connect("localhost", 443, #{handle => Conn})
     ),
+    wait_conn_closed(Conn, 1000),
     Payload = crypto:strong_rand_bytes(65537),
     Size = byte_size(Payload),
     erlang:garbage_collect(),
@@ -234,6 +714,545 @@ tc_conn_basic(Config) ->
             ct:fail({run_error, Error})
     after 10000 ->
         ct:fail("timeout waiting for DOWN from run process")
+    end.
+
+tc_closed_queues_release_payload(Config) ->
+    {ok, Conn} = quicer_nif:open_connection(maps:from_list(Config)),
+    {ok, Stream} = quicer:start_stream(Conn, [{active, false}]),
+    Payload = crypto:strong_rand_bytes(65539),
+    erlang:garbage_collect(),
+    {binary, Before} = process_info(self(), binary),
+    [{Address, Size, Refs}] = lists:usort([B || B = {_, 65539, _} <- Before]),
+    ok = quicer_nif:enable_sig_buffer(Stream),
+    ok = quicer_nif:mock_buffer_sig(Stream, self(), {buffered, Stream, Payload}),
+    ok = quicer:async_shutdown_connection(Conn, 0, 0),
+    receive
+        {buffered, Stream, Payload} -> ok
+    after 1000 -> ct:fail(buffer_timeout)
+    end,
+    wait_conn_closed(Stream, 1000),
+    wait_conn_closed(Conn, 1000),
+    lists:foreach(
+        fun(_) ->
+            ?assertEqual({error, closed}, quicer_nif:enable_sig_buffer(Stream)),
+            ?assertEqual(
+                {error, closed}, quicer_nif:mock_buffer_sig(Stream, self(), {Stream, Payload})
+            ),
+            ?assertEqual({error, closed}, quicer_nif:flush_stream_buffered_sigs(Stream)),
+            ?assertEqual({error, closed}, quicer:async_accept_stream(Conn, [{active, false}]))
+        end,
+        lists:seq(1, 100)
+    ),
+    {ok, Listener} = quicer:listen(0, default_listen_opts(Config)),
+    ok = quicer:close_listener(Listener),
+    ?assertEqual({error, closed}, quicer:async_accept(Listener, #{})),
+    erlang:garbage_collect(),
+    {binary, After} = process_info(self(), binary),
+    ?assertEqual({Address, Size, Refs}, lists:keyfind(Address, 1, After)),
+    ?assertEqual(Size, byte_size(Payload)).
+
+tc_handoff_shutdown_race(Config) ->
+    {NewOwner, OwnerRef} = spawn_monitor(fun Drain() ->
+        receive
+            stop -> ok;
+            _ -> Drain()
+        end
+    end),
+    try
+        lists:foreach(
+            fun(_) ->
+                {ok, Conn} = quicer_nif:open_connection(maps:from_list(Config)),
+                {ok, Stream} = quicer:start_stream(Conn, [{active, false}]),
+                {Closer, Ref} = spawn_monitor(fun() ->
+                    ok = quicer:async_shutdown_connection(Conn, 0, 0)
+                end),
+                Result = quicer:handoff_stream(Stream, NewOwner),
+                ?assert(lists:member(Result, [ok, {error, closed}])),
+                receive
+                    {'DOWN', Ref, process, Closer, normal} -> ok;
+                    {'DOWN', Ref, process, Closer, Reason} -> ct:fail({close_failed, Reason})
+                after 1000 -> ct:fail(close_timeout)
+                end,
+                wait_conn_closed(Stream, 1000),
+                wait_conn_closed(Conn, 1000)
+            end,
+            lists:seq(1, 20)
+        )
+    after
+        NewOwner ! stop,
+        receive
+            {'DOWN', OwnerRef, process, NewOwner, normal} -> ok
+        after 1000 -> ct:fail(owner_timeout)
+        end
+    end.
+
+tc_accept_shutdown_race(Config) ->
+    lists:foreach(
+        fun(_) ->
+            {ok, Conn} = quicer_nif:open_connection(maps:from_list(Config)),
+            Accept = fun() ->
+                lists:foreach(
+                    fun(_) ->
+                        Result = quicer:async_accept_stream(Conn, [{active, false}]),
+                        ?assert(lists:member(Result, [{ok, Conn}, {error, closed}]))
+                    end,
+                    lists:seq(1, 100)
+                )
+            end,
+            ?assertEqual(
+                [ok, ok, ok],
+                run_start_race([
+                    Accept,
+                    Accept,
+                    fun() -> quicer:async_shutdown_connection(Conn, 0, 0) end
+                ])
+            ),
+            wait_conn_closed(Conn, 1000),
+            ?assertEqual({error, closed}, quicer:async_accept_stream(Conn, [{active, false}]))
+        end,
+        lists:seq(1, 20)
+    ).
+
+tc_native_identity_during_close(Config) ->
+    {ok, Conn} = quicer_nif:open_connection(maps:from_list(Config)),
+    {ok, Stream} = quicer:start_stream(Conn, [{active, false}]),
+    {ok, ConnId} = quicer:get_conn_rid(Conn),
+    {ok, StreamId} = quicer:get_stream_rid(Stream),
+    ?assert(ConnId =/= 0 andalso StreamId =/= 0),
+    Read = fun() ->
+        lists:foreach(
+            fun(_) ->
+                {ok, CId} = quicer:get_conn_rid(Conn),
+                {ok, SId} = quicer:get_stream_rid(Stream),
+                ?assert(lists:member(CId, [0, ConnId])),
+                ?assert(lists:member(SId, [0, StreamId])),
+                ?assert(
+                    lists:member(
+                        quicer:async_handshake(Conn),
+                        [{error, invalid_state}, {error, closed}]
+                    )
+                )
+            end,
+            lists:seq(1, 1000)
+        )
+    end,
+    ?assertEqual(
+        [ok, ok, ok],
+        run_start_race([
+            Read,
+            Read,
+            fun() -> quicer:async_shutdown_connection(Conn, 0, 0) end
+        ])
+    ),
+    wait_conn_closed(Stream, 1000),
+    wait_conn_closed(Conn, 1000),
+    ?assertEqual({ok, 0}, quicer:get_stream_rid(Stream)),
+    ?assertEqual({ok, 0}, quicer:get_conn_rid(Conn)),
+    ?assertEqual({error, closed}, quicer:async_shutdown_connection(Conn, 0, 0)).
+
+tc_copy_stream_handle_closed(Config) ->
+    {ok, Conn} = quicer_nif:open_connection(maps:from_list(Config)),
+    {ok, Stream} = quicer:start_stream(Conn, [{active, false}]),
+    ok = quicer_nif:copy_stream_handle(Stream),
+    ?assertError(badarg, quicer_nif:copy_stream_handle(not_a_stream)),
+    Copies = fun() ->
+        lists:foreach(
+            fun(_) ->
+                ?assert(lists:member(quicer_nif:copy_stream_handle(Stream), [ok, {error, closed}]))
+            end,
+            lists:seq(1, 1000)
+        )
+    end,
+    Results = run_start_race([
+        Copies,
+        Copies,
+        Copies,
+        fun() -> quicer:async_shutdown_connection(Conn, 0, 0) end
+    ]),
+    ?assertEqual([ok, ok, ok, ok], Results),
+    wait_conn_closed(Stream, 1000),
+    lists:foreach(
+        fun(_) ->
+            ?assertEqual({error, closed}, quicer_nif:copy_stream_handle(Stream))
+        end,
+        lists:seq(1, 100)
+    ),
+    wait_conn_closed(Conn, 1000).
+
+tc_csend_stream_id_after_close(Config) ->
+    {ok, Conn} = quicer_nif:open_connection(maps:from_list(Config)),
+    %% The ID must survive close even without a start_complete subscription.
+    {ok, Stream} = quicer:async_csend(Conn, <<"test">>, [{active, false}], 0),
+    ?assertEqual({ok, 0}, quicer:get_stream_id(Stream)),
+    ok = quicer:async_shutdown_connection(Conn, 0, 0),
+    wait_conn_closed(Stream, 1000),
+    ?assertEqual({ok, 0}, quicer:get_stream_id(Stream)),
+    wait_conn_closed(Conn, 1000).
+
+tc_stream_id_during_start(Config) ->
+    Parent = self(),
+    Port = select_port(),
+    {Server, ServerRef} = spawn_monitor(fun() -> simple_conn_server(Parent, Config, Port) end),
+    receive
+        listener_ready -> ok
+    after 1000 -> ct:fail(listener_timeout)
+    end,
+    {ok, Conn} = quicer_nif:open_connection(maps:from_list(Config)),
+    {ok, Stream} = quicer:start_stream(Conn, [{active, false}]),
+    Readers = [
+        spawn_monitor(fun() ->
+            Parent ! {reader_ready, self()},
+            lists:foreach(
+                fun(_) ->
+                    case quicer:get_stream_id(Stream) of
+                        {ok, 0} -> ok;
+                        {error, invalid_state} -> ok
+                    end
+                end,
+                lists:seq(1, 1000)
+            )
+        end)
+     || _ <- lists:seq(1, 4)
+    ],
+    lists:foreach(
+        fun({Pid, _}) ->
+            receive
+                {reader_ready, Pid} -> ok
+            after 1000 -> ct:fail(reader_timeout)
+            end
+        end,
+        Readers
+    ),
+    {ok, Conn} = quicer:connect(
+        "localhost", Port, [{handle, Conn} | default_conn_opts(Config)], 5000
+    ),
+    lists:foreach(fun({_, Ref}) -> ensure_server_exit_normal(Ref) end, Readers),
+    ?assertEqual({ok, 0}, quicer:get_stream_id(Stream)),
+    ok = quicer:close_connection(Conn),
+    wait_conn_closed(Stream, 1000),
+    ?assertEqual({ok, 0}, quicer:get_stream_id(Stream)),
+    Server ! done,
+    ensure_server_exit_normal(ServerRef).
+
+tc_owner_handoff_during_start(Config) ->
+    Parent = self(),
+    Port = select_port(),
+    {Server, ServerRef} = spawn_monitor(fun() -> simple_conn_server(Parent, Config, Port) end),
+    receive
+        listener_ready -> ok
+    after 1000 -> ct:fail(listener_timeout)
+    end,
+    {ok, Conn} = quicer_nif:open_connection(maps:from_list(Config)),
+    {NextOwner, OwnerRef} = spawn_monitor(fun() -> handoff_owner_loop(Parent, Conn) end),
+    {ok, Conn} = quicer:async_connect("localhost", Port, [
+        {handle, Conn} | default_conn_opts(Config)
+    ]),
+    lists:foreach(
+        fun(_) ->
+            ok = quicer:controlling_process(Conn, NextOwner),
+            NextOwner ! hand_back,
+            receive
+                handed_back -> ok
+            after 1000 -> ct:fail(handoff_timeout)
+            end,
+            ?assertEqual({ok, Parent}, quicer:get_conn_owner(Conn))
+        end,
+        lists:seq(1, 100)
+    ),
+    NextOwner ! stop,
+    ensure_server_exit_normal(OwnerRef),
+    receive
+        {quic, connected, Conn, _} -> ok
+    after 5000 -> ct:fail(connect_timeout)
+    end,
+    {ok, Stream} = quicer:start_stream(Conn, [{active, false}]),
+    Modes = [false, true, once, 1, 2],
+    [ok, ok] = run_start_race([
+        fun() ->
+            lists:foreach(
+                fun(_) ->
+                    lists:foreach(fun(Mode) -> ok = quicer:setopt(Stream, active, Mode) end, Modes)
+                end,
+                lists:seq(1, 100)
+            )
+        end,
+        fun() ->
+            lists:foreach(
+                fun(_) ->
+                    {ok, Mode} = quicer:getopt(Stream, active),
+                    %% Numeric active settings accumulate: 1 followed by 2 is 3.
+                    ?assert(lists:member(Mode, [3 | Modes]))
+                end,
+                lists:seq(1, 1000)
+            )
+        end
+    ]),
+    ok = quicer:close_connection(Conn),
+    wait_conn_closed(Stream, 1000),
+    Server ! done,
+    ensure_server_exit_normal(ServerRef).
+
+handoff_owner_loop(Parent, Conn) ->
+    receive
+        hand_back ->
+            ok = quicer:controlling_process(Conn, Parent),
+            Parent ! handed_back,
+            handoff_owner_loop(Parent, Conn);
+        {quic, _, Conn, _} = Event ->
+            Parent ! Event,
+            handoff_owner_loop(Parent, Conn);
+        stop ->
+            ok
+    after 10000 -> ct:fail(owner_timeout)
+    end.
+
+tc_listener_close_races(Config) ->
+    Opts = default_listen_opts(Config),
+    lists:foreach(
+        fun(_) ->
+            {ok, Listener} = quicer:listen(0, Opts),
+            Results = run_start_race(
+                lists:duplicate(
+                    8,
+                    fun() -> quicer_nif:close_listener(Listener) end
+                )
+            ),
+            ?assertEqual([closed], [R || R <- Results, R =:= closed]),
+            ?assertEqual(7, length([R || R <- Results, R =:= {error, closed}])),
+            ?assertEqual({error, closed}, quicer:getopt(Listener, local_address)),
+            {ok, Restarted} = quicer:listen(0, Opts),
+            ok = quicer:stop_listener(Restarted),
+            [Start, closed] = run_start_race([
+                fun() -> quicer:start_listener(Restarted, 0, Opts) end,
+                fun() -> quicer_nif:close_listener(Restarted) end
+            ]),
+            ?assert(lists:member(Start, [ok, {error, closed}])),
+            ?assertEqual({error, closed}, quicer:start_listener(Restarted, 0, Opts))
+        end,
+        lists:seq(1, 20)
+    ),
+    Reg = proplists:get_value(quic_registration, Config, global),
+    ?assertEqual([], quicer:get_listeners(Reg)).
+
+tc_global_registration_lifecycle(_Config) ->
+    Results = run_start_race(
+        lists:duplicate(4, fun() ->
+            lists:foreach(
+                fun(_) ->
+                    ok = quicer_nif:reg_open(),
+                    Close = quicer_nif:reg_close(),
+                    ?assert(Close =:= ok orelse is_integer(Close))
+                end,
+                lists:seq(1, 20)
+            )
+        end)
+    ),
+    ?assertEqual([ok, ok, ok, ok], Results),
+    ok = quicer_nif:reg_open(),
+    ?assertEqual([], quicer:get_connections()),
+    ?assertEqual(0, quicer:count_reg_conns(global)).
+
+tc_config_during_start(Config) ->
+    Parent = self(),
+    Port = select_port(),
+    {Server, ServerRef} = spawn_monitor(fun() -> simple_conn_server(Parent, Config, Port) end),
+    receive
+        listener_ready -> ok
+    after 1000 -> ct:fail(listener_timeout)
+    end,
+    {ok, Conn} = quicer_nif:open_connection(maps:from_list(Config)),
+    {ok, Stream} = quicer:start_stream(Conn, [{active, false}]),
+    lists:foreach(
+        fun(Handle) ->
+            ?assertEqual({error, not_found}, quicer:getopt(Handle, settings, quic_configuration)),
+            ?assertEqual(
+                {error, not_found}, quicer:setopt(Handle, settings, #{}, quic_configuration)
+            )
+        end,
+        [Conn, Stream]
+    ),
+    ?assertEqual({error, invalid_state}, quicer:async_handshake(Conn)),
+    Readers = [
+        spawn_monitor(fun() ->
+            Parent ! {reader_ready, self()},
+            lists:foreach(
+                fun(_) ->
+                    case quicer:getopt(Handle, settings, quic_configuration) of
+                        {error, not_found} -> ok;
+                        {ok, _} -> ok
+                    end,
+                    ok = quicer:setopt(Conn, custom_verify, false),
+                    ?assertEqual({ok, false}, quicer:getopt(Conn, custom_verify))
+                end,
+                lists:seq(1, 1000)
+            )
+        end)
+     || Handle <- [Conn, Stream]
+    ],
+    lists:foreach(
+        fun({Pid, _}) ->
+            receive
+                {reader_ready, Pid} -> ok
+            after 1000 -> ct:fail(reader_timeout)
+            end
+        end,
+        Readers
+    ),
+    KeyLog = filename:join(?config(priv_dir, Config), "s10-keys.log"),
+    {ok, Conn} = quicer:connect(
+        "localhost",
+        Port,
+        [{handle, Conn}, {sslkeylogfile, KeyLog} | default_conn_opts(Config)],
+        5000
+    ),
+    lists:foreach(fun({_, Ref}) -> ensure_server_exit_normal(Ref) end, Readers),
+    {ok, Settings} = quicer:getopt(Conn, settings, quic_configuration),
+    ?assertEqual({ok, Settings}, quicer:getopt(Stream, settings, quic_configuration)),
+    ok = quicer:close_connection(Conn),
+    Server ! done,
+    ensure_server_exit_normal(ServerRef),
+    wait_conn_closed(Stream, 1000),
+    {ok, KeyLogContents} = file:read_file(KeyLog),
+    ?assertMatch({_, _}, binary:match(KeyLogContents, <<"CLIENT_TRAFFIC_SECRET_0">>)).
+
+tc_peercert_during_handshake(Config) ->
+    Parent = self(),
+    Port = select_port(),
+    {Server, ServerRef} = spawn_monitor(fun() -> simple_conn_server(Parent, Config, Port) end),
+    receive
+        listener_ready -> ok
+    after 1000 -> ct:fail(listener_timeout)
+    end,
+    {ok, Conn} = quicer_nif:open_connection(maps:from_list(Config)),
+    Readers = [
+        spawn_monitor(fun() ->
+            ?assertEqual({error, no_peercert}, quicer:peercert(Conn)),
+            Parent ! {reader_ready, self()},
+            cert_read_loop(Conn, false)
+        end)
+     || _ <- lists:seq(1, 4)
+    ],
+    lists:foreach(
+        fun({Pid, _}) ->
+            receive
+                {reader_ready, Pid} -> ok
+            after 1000 -> ct:fail(reader_timeout)
+            end
+        end,
+        Readers
+    ),
+    {ok, Conn, {Cert, _}} = quicer:connect(
+        "localhost",
+        Port,
+        [{handle, Conn}, {custom_verify, true} | default_conn_opts(Config)],
+        5000
+    ),
+    ?assertEqual({ok, Cert}, quicer:peercert(Conn)),
+    lists:foreach(fun({Pid, _}) -> Pid ! {expect_cert, Cert} end, Readers),
+    lists:foreach(
+        fun({Pid, _}) ->
+            receive
+                {cert_seen, Pid} -> ok
+            after 1000 -> ct:fail(cert_timeout)
+            end
+        end,
+        Readers
+    ),
+    ok = quicer:complete_cert_validation(Conn, true, ?QUIC_TLS_ALERT_CODE_SUCCESS),
+    %% Wait for the server handshake too, not just the local verification call.
+    Server ! peercert,
+    receive
+        {Server, peercert, _} -> ok
+    after 5000 -> ct:fail(server_handshake_timeout)
+    end,
+    ok = quicer:close_connection(Conn),
+    %% Part 1 still uses reference-only admission. Let polling readers
+    %% quiesce so their overlapping references cannot delay native close.
+    lists:foreach(fun({Pid, _}) -> Pid ! stop end, Readers),
+    lists:foreach(fun({_, Ref}) -> ensure_server_exit_normal(Ref) end, Readers),
+    wait_conn_closed(Conn, 1000),
+    Server ! done,
+    ensure_server_exit_normal(ServerRef).
+
+cert_read_loop(Conn, Seen) ->
+    receive
+        stop ->
+            ?assert(Seen);
+        {expect_cert, Cert} ->
+            ?assertEqual({ok, Cert}, quicer:peercert(Conn)),
+            {ok, Owner} = quicer:get_conn_owner(Conn),
+            Owner ! {cert_seen, self()},
+            cert_read_loop(Conn, true)
+    after 0 ->
+        case quicer:peercert(Conn) of
+            {error, closed} -> ?assert(Seen);
+            {error, no_peercert} -> cert_read_loop(Conn, Seen);
+            {ok, Der} when is_binary(Der) -> cert_read_loop(Conn, Seen)
+        end
+    end.
+
+tc_peercert_stream_owner_exit(Config) ->
+    Port = select_port(),
+    Parent = self(),
+    {Server, ServerRef} = spawn_monitor(fun() -> simple_conn_server(Parent, Config, Port) end),
+    receive
+        listener_ready -> ok
+    after 1000 ->
+        ct:fail(listener_timeout)
+    end,
+    {Owner, OwnerRef} = spawn_monitor(fun() ->
+        {ok, Conn} = quicer:connect("localhost", Port, default_conn_opts(Config), 5000),
+        {ok, Stream} = quicer:start_stream(Conn, [{active, false}]),
+        Parent ! {stream, self(), Stream},
+        receive
+            stop -> ok
+        after 10000 ->
+            ct:fail(owner_timeout)
+        end
+    end),
+    Stream =
+        receive
+            {stream, Owner, S} -> S
+        after 6000 ->
+            ct:fail(stream_timeout)
+        end,
+    %% Only the owner process retains the Erlang connection term. Readers
+    %% retain the stream while owner exit tears down the native connection.
+    Readers = [
+        spawn_monitor(fun() ->
+            ?assertEqual({error, no_peercert}, quicer:peercert(Stream)),
+            Parent ! {reader_ready, self()},
+            peercert_until_closed(Stream, 1000)
+        end)
+     || _ <- lists:seq(1, 4)
+    ],
+    lists:foreach(
+        fun({Pid, _}) ->
+            receive
+                {reader_ready, Pid} -> ok
+            after 1000 ->
+                ct:fail(reader_timeout)
+            end
+        end,
+        Readers
+    ),
+    Owner ! stop,
+    ensure_server_exit_normal(OwnerRef),
+    lists:foreach(fun({_, Ref}) -> ensure_server_exit_normal(Ref) end, Readers),
+    ?assertEqual({error, closed}, quicer:peercert(Stream)),
+    Server ! done,
+    ensure_server_exit_normal(ServerRef).
+
+peercert_until_closed(_Stream, 0) ->
+    ct:fail(stream_not_closed);
+peercert_until_closed(Stream, Attempts) ->
+    case quicer:peercert(Stream) of
+        {error, closed} ->
+            ok;
+        Result ->
+            ?assertEqual({error, no_peercert}, Result),
+            timer:sleep(1),
+            peercert_until_closed(Stream, Attempts - 1)
     end.
 
 run_tc_conn_basic(Config) ->
@@ -1273,14 +2292,31 @@ tc_conn_custom_verify_bad_server_cert(Config) ->
     end.
 
 tc_invalid_conn_reg(_Config) ->
-    Opts = default_conn_opts() ++ [{quic_registration, erlang:make_ref()}],
+    %% GIVEN: An ordinary Erlang reference is passed as a registration handle.
+    Reg = make_ref(),
+    %% WHEN: The caller tries to open, list, count or connect using that reference.
+    %% THEN: Open and connect return quic_registration, while list and count return badarg.
+    ?assertEqual(
+        {error, quic_registration}, quicer_nif:open_connection(#{quic_registration => Reg})
+    ),
+    ?assertEqual({error, badarg}, quicer:get_connections(Reg)),
+    ?assertEqual({error, badarg}, quicer:count_reg_conns(Reg)),
+    Opts = default_conn_opts() ++ [{quic_registration, Reg}],
     ?assertEqual({error, quic_registration}, quicer:connect("localhost", 443, Opts, 5000)).
 
 tc_closed_conn_reg(_Config) ->
+    %% GIVEN: The caller has closed a valid registration.
     {ok, ThisReg} = quicer:new_registration(
         atom_to_list(?FUNCTION_NAME), quic_execution_profile_max_throughput
     ),
     ok = quicer:close_registration(ThisReg),
+    %% WHEN: The caller reuses the handle to open, list, count or connect.
+    %% THEN: All four operations return {error, quic_registration}.
+    ?assertEqual(
+        {error, quic_registration}, quicer_nif:open_connection(#{quic_registration => ThisReg})
+    ),
+    ?assertEqual({error, quic_registration}, quicer:get_connections(ThisReg)),
+    ?assertEqual({error, quic_registration}, quicer:count_reg_conns(ThisReg)),
     Opts = default_conn_opts() ++ [{quic_registration, ThisReg}],
     ?assertEqual({error, quic_registration}, quicer:connect("localhost", 443, Opts, 5000)).
 
@@ -1299,6 +2335,40 @@ tc_conn_probe(_) ->
 %%%
 select_port() ->
     select_free_port(quic).
+
+connect_to_listener(Listener, Port, Opts) ->
+    {ok, Listener} = quicer:async_accept(Listener, #{}),
+    {ok, Client} = quicer:async_connect("127.0.0.1", Port, Opts),
+    receive
+        {quic, new_conn, Server, _} -> {Client, Server}
+    after 5000 -> ct:fail(accept_timeout)
+    end.
+
+%% Simulate NAT rebinding. Only the server sees a change of source port.
+udp_relay(Parent, ServerPort) ->
+    IP = {127, 0, 0, 1},
+    Opts = [binary, {ip, IP}, {active, true}],
+    {ok, Front} = gen_udp:open(0, Opts),
+    {ok, Port} = inet:port(Front),
+    Parent ! {self(), ready, Port},
+    Loop = fun Forward(Back, ClientPort) ->
+        receive
+            {udp, _, IP, ServerPort, Packet} ->
+                ok = gen_udp:send(Front, IP, ClientPort, Packet),
+                Forward(Back, ClientPort);
+            {udp, Front, IP, From, Packet} ->
+                ok = gen_udp:send(Back, IP, ServerPort, Packet),
+                Forward(Back, From);
+            rebind ->
+                {ok, NewBack} = gen_udp:open(0, Opts),
+                {ok, NewPort} = inet:port(NewBack),
+                Parent ! {self(), rebound, NewPort},
+                Forward(NewBack, ClientPort);
+            stop ->
+                ok
+        end
+    end,
+    Loop(Front, undefined).
 
 simple_conn_server(Owner, Config, Port) ->
     {ok, L} = quicer:listen(Port, default_listen_opts(Config)),

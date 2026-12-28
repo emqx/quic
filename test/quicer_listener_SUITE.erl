@@ -587,22 +587,8 @@ tc_listener_lock(Config) ->
     Options = {ListenerOpts, ConnectionOpts, StreamOpts},
 
     %% GIVEN: A QUIC connection between example client and example server
-    {ok, QuicApp} = quicer:spawn_listener(sample, Port, Options),
-    ClientConnOpts = default_conn_opts_verify(Config, ca),
-    {ok, ClientConnPid} = example_client_connection:start_link(
-        "localhost",
-        Port,
-        {ClientConnOpts, default_stream_opts()}
-    ),
-
-    %% ensure conn successfully established before lock
-    #{is_resumed := false} = snabbkaffe:retry(
-        50,
-        20,
-        fun() ->
-            #{is_resumed := false} = quicer_connection:get_cb_state(ClientConnPid)
-        end
-    ),
+    {ok, QuicApp} = quicer:spawn_listener(?FUNCTION_NAME, Port, Options),
+    ClientConnPid = start_connected_client(Port, Config),
 
     %% WHEN: the listener is locked
     ok = quicer_listener:lock(QuicApp, infinity),
@@ -636,9 +622,8 @@ tc_listener_lock(Config) ->
             ok
     end,
 
-    gen_server:stop(ClientConnPid),
-    quicer_listener:stop_listener(QuicApp),
-    ok.
+    ok = gen_server:stop(ClientConnPid),
+    ok = quicer:terminate_listener(?FUNCTION_NAME).
 
 tc_listener_conf_reload(Config) ->
     process_flag(trap_exit, true),
@@ -665,15 +650,9 @@ tc_listener_conf_reload(Config) ->
     Options = {ListenerOpts, ConnectionOpts, StreamOpts},
 
     %% GIVEN: a QUIC connection between example client and example server
-    {ok, QuicApp} = quicer:spawn_listener(sample, Port, Options),
-    ClientConnOpts = default_conn_opts_verify(Config, ca),
-    {ok, ClientConnPid} = example_client_connection:start_link(
-        "localhost",
-        Port,
-        {ClientConnOpts, default_stream_opts()}
-    ),
+    {ok, QuicApp} = quicer:spawn_listener(?FUNCTION_NAME, Port, Options),
+    ClientConnPid = start_connected_client(Port, Config),
 
-    ct:pal("C1 status : ~p", [sys:get_status(ClientConnPid)]),
     {ok, LHandle} = quicer_listener:get_handle(QuicApp, 5000),
 
     %% WHEN: the listener is reloaded with new listener opts (New cert, key and cacert).
@@ -750,8 +729,9 @@ tc_listener_conf_reload(Config) ->
         quicer_test_lib:report_unhandled_messages(),
         ct:fail("nothing from conn 2")
     end,
-    catch gen_server:stop(ClientConnPid),
-    quicer_listener:stop_listener(QuicApp).
+    ok = quicer:close_connection(Conn2),
+    ok = gen_server:stop(ClientConnPid),
+    ok = quicer:terminate_listener(?FUNCTION_NAME).
 
 tc_listener_conf_reload_listen_on(Config) ->
     process_flag(trap_exit, true),
@@ -777,15 +757,9 @@ tc_listener_conf_reload_listen_on(Config) ->
     Options = {ListenerOpts, ConnectionOpts, StreamOpts},
 
     %% GIVEN: a QUIC connection between example client and example server
-    {ok, QuicApp} = quicer:spawn_listener(sample, Port, Options),
-    ClientConnOpts = default_conn_opts_verify(Config, ca),
-    {ok, ClientConnPid} = example_client_connection:start_link(
-        "localhost",
-        Port,
-        {ClientConnOpts, default_stream_opts()}
-    ),
+    {ok, QuicApp} = quicer:spawn_listener(?FUNCTION_NAME, Port, Options),
+    ClientConnPid = start_connected_client(Port, Config),
 
-    ct:pal("C1 status : ~p", [sys:get_status(ClientConnPid)]),
     {ok, LHandle} = quicer_listener:get_handle(QuicApp, 5000),
     %% WHEN: the listener is reloaded with ListenOn (new bind address)
     NewPort = select_port(),
@@ -833,8 +807,9 @@ tc_listener_conf_reload_listen_on(Config) ->
         quicer_test_lib:report_unhandled_messages(),
         ct:fail("nothing from conn 2")
     end,
-    gen_server:stop(ClientConnPid),
-    quicer_listener:stop_listener(QuicApp).
+    ok = quicer:close_connection(Conn2),
+    ok = gen_server:stop(ClientConnPid),
+    ok = quicer:terminate_listener(?FUNCTION_NAME).
 
 tc_listener_conf_reload_listen_on_neg(Config) ->
     process_flag(trap_exit, true),
@@ -861,14 +836,8 @@ tc_listener_conf_reload_listen_on_neg(Config) ->
 
     %% Given a QUIC connection between example client and example server
     {ok, QuicApp} = quicer:spawn_listener(?FUNCTION_NAME, Port, Options),
-    ClientConnOpts = default_conn_opts_verify(Config, ca),
-    {ok, ClientConnPid} = example_client_connection:start_link(
-        "localhost",
-        Port,
-        {ClientConnOpts, default_stream_opts()}
-    ),
+    ClientConnPid = start_connected_client(Port, Config),
 
-    ct:pal("C1 status : ~p", [sys:get_status(ClientConnPid)]),
     {ok, LHandle} = quicer_listener:get_handle(QuicApp, 5000),
 
     %% WHEN: the listener is reloaded with ListenOn (new invalid bind address)
@@ -918,7 +887,9 @@ tc_listener_conf_reload_listen_on_neg(Config) ->
         quicer_test_lib:report_unhandled_messages(),
         ct:fail("nothing from conn 2")
     end,
-    quicer:stop_listener(?FUNCTION_NAME).
+    ok = quicer:close_connection(Conn2),
+    ok = gen_server:stop(ClientConnPid),
+    ok = quicer:terminate_listener(?FUNCTION_NAME).
 
 tc_stop_close_listener(Config) ->
     Port = select_port(),
@@ -1226,6 +1197,15 @@ tc_count_conns(Config) ->
     quicer:terminate_listener(sample2).
 
 %%% Helpers
+
+start_connected_client(Port, Config) ->
+    {ok, Pid} = example_client_connection:start_link(
+        "localhost", Port, {default_conn_opts_verify(Config, ca), default_stream_opts()}
+    ),
+    %% start_link/3 starts the handshake asynchronously. Stopping the listener
+    %% before it accepts the client can leave the client waiting for a reply.
+    ?retry(50, 20, ?assertMatch(#{is_resumed := false}, quicer_connection:get_cb_state(Pid))),
+    Pid.
 
 check_new_conn_server_name(Config, Host, ExpectedServerName) ->
     {ok, L} = quicer:listen(0, default_listen_opts(Config)),

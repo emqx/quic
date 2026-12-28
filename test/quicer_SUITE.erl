@@ -3483,6 +3483,8 @@ tc_peercert_client(Config) ->
     ),
     {ok, {_, _}} = quicer:sockname(Conn),
     {ok, PeerCert} = quicer:peercert(Conn),
+    {ok, Stream} = quicer:start_stream(Conn, [{active, false}]),
+    ?assertEqual({ok, PeerCert}, quicer:peercert(Stream)),
     OTPCert = public_key:pkix_decode_cert(PeerCert, otp),
     Subject =
         {rdnSequence, [

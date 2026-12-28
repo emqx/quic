@@ -35,6 +35,7 @@
     tc_stream_owner_down/1,
     tc_stream_acceptor_down/1,
     tc_stream_owner_unreachable/1,
+    tc_stream_acceptor_and_owner_unreachable/1,
     tc_conn_owner_down/1,
     tc_conn_close_flag_1/1,
     tc_conn_close_flag_2/1,
@@ -204,6 +205,7 @@ all() ->
         tc_stream_owner_down,
         tc_stream_acceptor_down,
         tc_stream_owner_unreachable,
+        tc_stream_acceptor_and_owner_unreachable,
         tc_conn_owner_down,
         tc_conn_close_flag_1,
         tc_conn_close_flag_2,
@@ -674,6 +676,18 @@ tc_stream_acceptor_down(Config) ->
     ok.
 
 tc_stream_owner_unreachable(Config) ->
+    %% GIVEN: No stream acceptors are queued, so streams go directly to the connection owner.
+    %% WHEN: The owner exits after receiving the first stream in a batch.
+    %% THEN: A later stream is rejected without an acceptor_down_fallback event.
+    check_stream_owner_unreachable(Config, 0).
+
+tc_stream_acceptor_and_owner_unreachable(Config) ->
+    %% GIVEN: The connection owner queues an accept for every stream in the batch.
+    %% WHEN: The owner exits after receiving the first stream.
+    %% THEN: Delivery to a queued acceptor and the fallback to the owner both fail.
+    check_stream_owner_unreachable(Config, 128).
+
+check_stream_owner_unreachable(Config, Acceptors) ->
     ?my_check_trace(
         #{timetrap => 15000},
         begin
@@ -682,7 +696,7 @@ tc_stream_owner_unreachable(Config) ->
             ]),
             {ok, {_, Port}} = quicer:getopt(Listener, local_address),
             try
-                stream_owner_unreachable(Listener, Port, 20)
+                stream_owner_unreachable(Listener, Port, Acceptors, 20)
             after
                 quicer:close_listener(Listener)
             end,
@@ -700,6 +714,8 @@ tc_stream_owner_unreachable(Config) ->
                 } = Event <- Trace
             ],
             ?assertMatch([_ | _], Rejected),
+            Fallbacks = [E || #{?snk_kind := debug, tag := "acceptor_down_fallback"} = E <- Trace],
+            ?assertEqual(Acceptors > 0, Fallbacks =/= []),
             ct:pal("Rejected ~p peer streams", [length(Rejected)])
         end
     ).
@@ -3629,9 +3645,9 @@ tc_handle_call_stream(Config) ->
     ok.
 
 %%% Internal Helpers
-stream_owner_unreachable(_Listener, _Port, 0) ->
+stream_owner_unreachable(_Listener, _Port, _Acceptors, 0) ->
     ct:fail("Peer stream rejection was not observed");
-stream_owner_unreachable(Listener, Port, Attempts) ->
+stream_owner_unreachable(Listener, Port, Acceptors, Attempts) ->
     Parent = self(),
     {Owner, MRef} = spawn_monitor(fun() ->
         {ok, Listener} = quicer_nif:async_accept(Listener, #{}),
@@ -3641,6 +3657,12 @@ stream_owner_unreachable(Listener, Port, Attempts) ->
                 {quic, new_conn, C, _} -> C
             end,
         {ok, Conn} = quicer:handshake(Conn),
+        %% When the connection owner is also the queued acceptor, exiting
+        %% after the first stream makes both delivery attempts fail.
+        lists:foreach(
+            fun(_) -> {ok, Conn} = quicer:async_accept_stream(Conn, [{active, false}]) end,
+            lists:seq(1, Acceptors)
+        ),
         Parent ! {self(), connected},
         %% Exit while the remaining streams in the receive batch are accepted.
         receive
@@ -3702,7 +3724,7 @@ stream_owner_unreachable(Listener, Port, Attempts) ->
         )
     of
         {ok, _} -> ok;
-        timeout -> stream_owner_unreachable(Listener, Port, Attempts - 1)
+        timeout -> stream_owner_unreachable(Listener, Port, Acceptors, Attempts - 1)
     end.
 
 default_stream_opts() ->

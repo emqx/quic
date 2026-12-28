@@ -116,6 +116,24 @@ ERL_NIF_TERM parse_conn_event_mask(ErlNifEnv *env,
 
 QUIC_STATUS selected_owner_unreachable(QuicerStreamCTX *s_ctx);
 
+int
+send_to_conn_owner(QuicerConnCTX *c_ctx, ERL_NIF_TERM report)
+{
+  enif_mutex_lock(c_ctx->lock);
+  int sent = c_ctx->owner && enif_send(NULL, &c_ctx->owner->Pid, NULL, report);
+  enif_mutex_unlock(c_ctx->lock);
+  return sent;
+}
+
+static BOOLEAN
+conn_event_enabled(QuicerConnCTX *c_ctx, uint32_t mask)
+{
+  enif_mutex_lock(c_ctx->lock);
+  BOOLEAN enabled = (c_ctx->event_mask & mask) != 0;
+  enif_mutex_unlock(c_ctx->lock);
+  return enabled;
+}
+
 ERL_NIF_TERM
 peercert1(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
 {
@@ -124,11 +142,16 @@ peercert1(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
   ERL_NIF_TERM res = ATOM_UNDEFINED;
   void *q_ctx;
   QuicerConnCTX *c_ctx;
+  QuicerStreamCTX *s_ctx = NULL;
 
   if (enif_get_resource(env, ctx, ctx_stream_t, &q_ctx))
     {
-      // @FIXME: get s_ctx handle first.
-      c_ctx = ((QuicerStreamCTX *)q_ctx)->c_ctx;
+      s_ctx = (QuicerStreamCTX *)q_ctx;
+      if (!LOCAL_REFCNT(get_stream_handle(s_ctx)))
+        {
+          return ERROR_TUPLE_2(ATOM_CLOSED);
+        }
+      c_ctx = s_ctx->c_ctx;
     }
   else if (enif_get_resource(env, ctx, ctx_connection_t, &q_ctx))
     {
@@ -141,7 +164,8 @@ peercert1(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
 
   if (!c_ctx || !LOCAL_REFCNT(get_conn_handle(c_ctx)))
     {
-      return ERROR_TUPLE_2(ATOM_CLOSED);
+      res = ERROR_TUPLE_2(ATOM_CLOSED);
+      goto exit_stream;
     }
 
   assert(c_ctx);
@@ -157,6 +181,11 @@ peercert1(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
 exit:
   enif_mutex_unlock(c_ctx->lock);
   LOCAL_REFCNT(put_conn_handle(c_ctx));
+exit_stream:
+  if (s_ctx)
+    {
+      LOCAL_REFCNT(put_stream_handle(s_ctx));
+    }
   return res;
 }
 
@@ -258,14 +287,23 @@ dump_sslkeylogfile(_In_z_ const char *FileName,
 static void
 safe_dump_conn_tls_secrets(QuicerConnCTX *c_ctx)
 {
-
-  if (NULL != c_ctx && NULL != c_ctx->TlsSecrets
-      && NULL != c_ctx->ssl_keylogfile)
+  // Only called by serialized connection callbacks: MsQuic's writes to the
+  // TLS buffer cannot overlap this copy. The mutex protects pointer
+  // publication.
+  char *filename = NULL;
+  QUIC_TLS_SECRETS secrets;
+  enif_mutex_lock(c_ctx->lock);
+  if (c_ctx->TlsSecrets && c_ctx->ssl_keylogfile)
     {
-      dump_sslkeylogfile(c_ctx->ssl_keylogfile, *(c_ctx->TlsSecrets));
-      // @NOTE: only free ssl_keylogfile not TlsSecrets
-      CXPLAT_FREE(c_ctx->ssl_keylogfile, QUICER_TRACE);
+      secrets = *c_ctx->TlsSecrets;
+      filename = c_ctx->ssl_keylogfile;
       c_ctx->ssl_keylogfile = NULL;
+    }
+  enif_mutex_unlock(c_ctx->lock);
+  if (filename)
+    {
+      dump_sslkeylogfile(filename, secrets);
+      CXPLAT_FREE(filename, QUICER_TRACE);
     }
 }
 
@@ -293,7 +331,8 @@ assign_registration(ErlNifEnv *env,
     {
       return FALSE;
     }
-  CONN_LINK_REGISTRATION(c_ctx, r_ctx);
+  // Retain the parent privately until setup is ready for enumeration.
+  c_ctx->r_ctx = r_ctx;
   return TRUE;
 }
 //
@@ -409,9 +448,11 @@ _IRQL_requires_max_(DISPATCH_LEVEL)
 
   if (is_destroy)
     {
-      enif_mutex_lock(c_ctx->lock);
       safe_dump_conn_tls_secrets(c_ctx);
+      enif_mutex_lock(c_ctx->lock);
       c_ctx->is_closed = TRUE; // client shutdown completed
+      c_ctx->is_startable = FALSE;
+      c_ctx->is_shutdown_complete = TRUE;
       enif_mutex_unlock(c_ctx->lock);
 
       CXPLAT_DBG_ASSERT(c_ctx->Connection);
@@ -525,9 +566,10 @@ ServerConnectionCallback(HQUIC Connection,
 
   if (is_destroy)
     {
-      enif_mutex_lock(c_ctx->lock);
       safe_dump_conn_tls_secrets(c_ctx);
+      enif_mutex_lock(c_ctx->lock);
       c_ctx->is_closed = TRUE;
+      c_ctx->is_shutdown_complete = TRUE;
       enif_mutex_unlock(c_ctx->lock);
 
       put_conn_handle(c_ctx);
@@ -546,7 +588,7 @@ open_connectionX(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
   ERL_NIF_TERM eHandle;
   ERL_NIF_TERM res = ERROR_TUPLE_2(ATOM_ERROR_INTERNAL_ERROR);
   QuicerRegistrationCTX *r_ctx = NULL;
-  ERL_NIF_TERM options = argv[0];
+  ERL_NIF_TERM options = argc == 1 ? argv[0] : enif_make_new_map(env);
 
   if (argc == 1)
     {
@@ -591,9 +633,8 @@ open_connectionX(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
       goto exit;
     }
 
-  // It is safe to use r_ctx here since
-  // it is passed as argument which beam still has reference to
-  CONN_LINK_REGISTRATION(c_ctx, r_ctx);
+  // Transfer the acquired registration reference to the connection.
+  c_ctx->r_ctx = r_ctx;
 
   enif_mutex_lock(r_ctx->lock);
   if (!r_ctx->Registration)
@@ -615,13 +656,22 @@ open_connectionX(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
       goto exit;
     }
 
-  if (!IS_SAME_TERM(ATOM_OK,
-                    (res = parse_conn_resume_ticket(env, options, c_ctx))))
+  res = parse_conn_resume_ticket(env, options, c_ctx);
+  if (!IS_SAME_TERM(ATOM_OK, res))
     {
-      goto exit;
+      // Suppress the close notification for a failed open. SHUTDOWN_COMPLETE
+      // releases the initial reference.
+      c_ctx->is_shutdown_complete = TRUE;
+      MsQuic->ConnectionShutdown(
+          c_ctx->Connection, QUIC_CONNECTION_SHUTDOWN_FLAG_SILENT, 0);
+      return res;
     }
 
+  // MsQuic ignores registration shutdown for unstarted clients. Publish last
+  // because get_connections can expose the handle for immediate shutdown.
+  c_ctx->is_startable = TRUE;
   eHandle = enif_make_resource(env, c_ctx);
+  CONN_LINK_REGISTRATION(c_ctx, r_ctx);
   return SUCCESS(eHandle);
 
 exit:
@@ -645,6 +695,7 @@ async_connect3(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
   QuicerRegistrationCTX *r_ctx = NULL;
   BOOLEAN is_reuse_handle = FALSE;
   BOOLEAN is_locked = FALSE;
+  BOOLEAN has_call_ref = FALSE;
 
   int port = 0;
   char host[256] = { 0 };
@@ -669,16 +720,28 @@ async_connect3(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
       /* Reuse c_ctx from existing connection handle */
       if (enif_get_resource(env, eHandle, ctx_connection_t, (void **)&c_ctx))
         {
-          assert(c_ctx->is_closed);
-          assert(c_ctx->owner);
-          // r_ctx is already kept when open the connection
-          r_ctx = c_ctx->r_ctx;
-          // @NOTE: get reg handle for this fun call, put it before return
-          if (!get_reg_handle(r_ctx))
+          if (!get_conn_handle(c_ctx))
             {
-              c_ctx->r_ctx = NULL;
-              return ERROR_TUPLE_2(ATOM_QUIC_REGISTRATION);
+              return ERROR_TUPLE_2(ATOM_CLOSED);
             }
+          has_call_ref = TRUE;
+          enif_mutex_lock(c_ctx->lock);
+          is_locked = TRUE;
+          if (!c_ctx->is_startable)
+            {
+              res = ERROR_TUPLE_2(c_ctx->is_closed ? ATOM_CLOSED
+                                                   : ATOM_ERROR_INVALID_STATE);
+              goto Exit;
+            }
+          if (!c_ctx->Connection || !c_ctx->owner || !c_ctx->r_ctx)
+            {
+              res = ERROR_TUPLE_2(ATOM_ERROR_INVALID_STATE);
+              goto Exit;
+            }
+          // Claim this one-shot start while holding the mutex. The call
+          // reference keeps the connection and its registration alive.
+          c_ctx->is_startable = FALSE;
+          r_ctx = c_ctx->r_ctx;
           is_reuse_handle = TRUE;
         }
       else
@@ -727,15 +790,6 @@ async_connect3(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
   CXPLAT_FRE_ASSERT(r_ctx);
   CXPLAT_FRE_ASSERT(c_ctx);
 
-  // Now we have c_ctx either
-  // a) passed in as handle
-  // b) newly allocated
-  if (is_reuse_handle)
-    {
-      enif_mutex_lock(c_ctx->lock);
-      is_locked = TRUE;
-    }
-
   Registration = r_ctx->Registration;
   CXPLAT_DBG_ASSERT(Registration);
   CXPLAT_DBG_ASSERT(c_ctx->owner);
@@ -771,6 +825,10 @@ async_connect3(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
   // Open Connection if not reused
   if (!is_reuse_handle)
     {
+      // ConnectionOpen publishes the callback. Keep a separate call
+      // reference until setup returns, even if shutdown completes meanwhile.
+      has_call_ref = get_conn_handle(c_ctx);
+      CXPLAT_FRE_ASSERT(has_call_ref);
       if (QUIC_FAILED(Status = MsQuic->ConnectionOpen(Registration,
                                                       ClientConnectionCallback,
                                                       c_ctx,
@@ -782,11 +840,15 @@ async_connect3(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
         }
       else
         {
-          assert(c_ctx->is_closed);
           res = parse_conn_resume_ticket(env, eoptions, c_ctx);
           // we could only lock it after resume ticket is set
           enif_mutex_lock(c_ctx->lock);
           is_locked = TRUE;
+          if (c_ctx->is_shutdown_complete)
+            {
+              res = ERROR_TUPLE_2(ATOM_CLOSED);
+              goto Exit;
+            }
           if (!IS_SAME_TERM(ATOM_OK, res))
             {
               goto Error;
@@ -794,6 +856,10 @@ async_connect3(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
         }
     }
   c_ctx->is_closed = FALSE; // connection opened.
+  // SetParam may wait for the connection worker, whose callbacks take this
+  // mutex. The call pin keeps native/configuration state alive while unlocked.
+  enif_mutex_unlock(c_ctx->lock);
+  is_locked = FALSE;
 
   // optional set sslkeylogfile
   parse_sslkeylogfile_option(env, eoptions, c_ctx);
@@ -811,6 +877,13 @@ async_connect3(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
       goto Error;
     }
 
+  enif_mutex_lock(c_ctx->lock);
+  is_locked = TRUE;
+  if (c_ctx->is_shutdown_complete)
+    {
+      res = ERROR_TUPLE_2(ATOM_CLOSED);
+      goto Exit;
+    }
   if (!IS_SAME_TERM(ATOM_OK,
                     (res = parse_conn_event_mask(env, eoptions, c_ctx))))
     {
@@ -829,7 +902,7 @@ async_connect3(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
   if (!c_ctx->is_monitored
       && 0
              == enif_monitor_process(
-                 NULL, c_ctx, &c_ctx->owner->Pid, &c_ctx->owner_mon))
+                 env, c_ctx, &c_ctx->owner->Pid, &c_ctx->owner_mon))
     {
       c_ctx->is_monitored = TRUE;
     }
@@ -843,42 +916,58 @@ async_connect3(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
                                             host,
                                             port)))
     {
-      AcceptorDestroy(c_ctx->owner);
-      c_ctx->owner = NULL;
-
-      if (Status != QUIC_STATUS_INVALID_PARAMETER)
-        {
-          c_ctx->Connection = NULL;
-        }
-
+      // A synchronous start failure does not close the native handle.
+      // Keep it and the owner valid for outstanding callers and callbacks.
       res = ERROR_TUPLE_2(ATOM_CONN_START_ERROR);
       TP_NIF_3(start_fail, (uintptr_t)(c_ctx->Connection), Status);
       goto Error;
     }
 
-  eHandle = enif_make_resource(env, c_ctx);
-
-  enif_mutex_unlock(c_ctx->lock);
-
-  if (is_reuse_handle)
+  if (!is_reuse_handle)
     {
-      put_reg_handle(r_ctx);
+      CONN_LINK_REGISTRATION(c_ctx, r_ctx);
     }
-
-  return SUCCESS(eHandle);
+  eHandle = enif_make_resource(env, c_ctx);
+  res = SUCCESS(eHandle);
+  goto Exit;
 
 Error:
+  if (!is_locked)
+    {
+      enif_mutex_lock(c_ctx->lock);
+      is_locked = TRUE;
+    }
+  c_ctx->is_closed = TRUE;
+  c_ctx->is_startable = FALSE;
+  // Mark shutdown-complete before calling ConnectionShutdown so the
+  // SHUTDOWN_COMPLETE handler suppresses the owner notification for a
+  // connection that was never successfully started.
+  c_ctx->is_shutdown_complete = TRUE;
+  enif_mutex_unlock(c_ctx->lock);
+  is_locked = FALSE;
+  if (c_ctx->Connection)
+    {
+      // Shutdown completion alone releases the lifecycle reference. It may
+      // already be queued by another caller or registration shutdown; never
+      // also release that reference here. Pre-start streams must drain too.
+      MsQuic->ConnectionShutdown(
+          c_ctx->Connection, QUIC_CONNECTION_SHUTDOWN_FLAG_SILENT, 0);
+    }
+  else
+    {
+      // No native handle/callback owns the initial reference yet.
+      put_conn_handle(c_ctx);
+    }
+
+Exit:
   if (is_locked)
     {
       enif_mutex_unlock(c_ctx->lock);
     }
-  if (is_reuse_handle)
+  if (has_call_ref)
     {
-      // we get the handle at the begining of this function
-      put_reg_handle(r_ctx);
+      put_conn_handle(c_ctx);
     }
-  c_ctx->is_closed = TRUE;
-  put_conn_handle(c_ctx);
   return res;
 }
 
@@ -907,11 +996,23 @@ async_accept2(ErlNifEnv *env,
       return ERROR_TUPLE_2(ATOM_BAD_PID);
     }
 
-  AcceptorEnqueue(l_ctx->acceptor_queue, acceptor);
-
-  assert(enif_is_process_alive(env, &(acceptor->Pid)));
-
-  return SUCCESS(listener);
+  if (!get_listener_handle(l_ctx))
+    {
+      AcceptorDestroy(acceptor);
+      return ERROR_TUPLE_2(ATOM_CLOSED);
+    }
+  enif_mutex_lock(l_ctx->lock);
+  ERL_NIF_TERM result = ERROR_TUPLE_2(ATOM_CLOSED);
+  if (!l_ctx->is_closed)
+    {
+      AcceptorEnqueue(l_ctx->acceptor_queue, acceptor);
+      acceptor = NULL;
+      result = SUCCESS(listener);
+    }
+  enif_mutex_unlock(l_ctx->lock);
+  AcceptorDestroy(acceptor);
+  put_listener_handle(l_ctx);
+  return result;
 }
 
 ERL_NIF_TERM
@@ -924,12 +1025,6 @@ shutdown_connection3(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
   if (!enif_get_resource(env, argv[0], ctx_connection_t, (void **)&c_ctx))
     {
       return ERROR_TUPLE_2(ATOM_BADARG);
-    }
-
-  if (!c_ctx->Connection)
-    {
-      // already closed
-      return ERROR_TUPLE_2(ATOM_CLOSED);
     }
 
   if (!enif_get_uint(env, argv[1], &flags))
@@ -1048,20 +1143,28 @@ get_conn_rid1(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
       return ERROR_TUPLE_2(ATOM_BADARG);
     }
 
-  return SUCCESS(enif_make_ulong(env, (unsigned long)c_ctx->Connection));
+  // Preserve the diagnostic API's zero identity after native release, without
+  // racing the finalizer's handle clearing. No native pointer is read
+  // unpinned.
+  unsigned long rid = 0;
+  if (get_conn_handle(c_ctx))
+    {
+      rid = (unsigned long)c_ctx->Connection;
+      put_conn_handle(c_ctx);
+    }
+  return SUCCESS(enif_make_ulong(env, rid));
 }
 
 QUIC_STATUS
 continue_connection_handshake(QuicerConnCTX *c_ctx)
 {
-  QUIC_STATUS Status = QUIC_STATUS_SUCCESS;
-
-  CXPLAT_FRE_ASSERT(c_ctx);
-  CXPLAT_FRE_ASSERT(c_ctx->Connection);
-
-  Status = MsQuic->ConnectionSetConfiguration(
-      c_ctx->Connection, c_ctx->config_ctx->Configuration);
-  return Status;
+  QuicerConfigCTX *config = get_conn_config(c_ctx);
+  if (!config)
+    {
+      return QUIC_STATUS_INVALID_STATE;
+    }
+  return MsQuic->ConnectionSetConfiguration(c_ctx->Connection,
+                                            config->Configuration);
 }
 
 ERL_NIF_TERM
@@ -1082,12 +1185,12 @@ async_handshake_X(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
       return ERROR_TUPLE_2(ATOM_BADARG);
     }
 
-  TP_NIF_3(start, (uintptr_t)c_ctx->Connection, 0);
-
   if (!get_conn_handle(c_ctx))
     {
       return ERROR_TUPLE_2(ATOM_CLOSED);
     }
+
+  TP_NIF_3(start, (uintptr_t)c_ctx->Connection, 0);
 
   if (argc > 1)
     {
@@ -1102,7 +1205,10 @@ async_handshake_X(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
           goto exit;
         }
 
-      if (!set_owner_recv_mode(c_ctx->owner, env, active_val))
+      enif_mutex_lock(c_ctx->lock);
+      BOOLEAN mode_set = set_owner_recv_mode(c_ctx->owner, env, active_val);
+      enif_mutex_unlock(c_ctx->lock);
+      if (!mode_set)
         {
           res = ERROR_TUPLE_2(ATOM_BADARG);
           goto exit;
@@ -1139,15 +1245,14 @@ handle_connection_event_connected(QuicerConnCTX *c_ctx,
 {
   assert(QUIC_CONNECTION_EVENT_CONNECTED == Event->Type);
   assert(c_ctx->Connection);
-  ACCEPTOR *acc = c_ctx->owner;
-  assert(acc);
-  ErlNifPid *acc_pid = &(acc->Pid);
 
   // A monitor is automatically removed when it triggers or when the
   // resource is deallocated.
   enif_mutex_lock(c_ctx->lock);
   if ((!c_ctx->is_monitored)
-      && 0 == enif_monitor_process(NULL, c_ctx, acc_pid, &c_ctx->owner_mon))
+      && 0
+             == enif_monitor_process(
+                 NULL, c_ctx, &c_ctx->owner->Pid, &c_ctx->owner_mon))
     {
       c_ctx->is_monitored = TRUE;
     }
@@ -1182,7 +1287,7 @@ handle_connection_event_connected(QuicerConnCTX *c_ctx,
 
   // testing this, just unblock acceptor
   // should pick a 'acceptor' here?
-  if (!enif_send(NULL, acc_pid, NULL, report))
+  if (!send_to_conn_owner(c_ctx, report))
     {
       return QUIC_STATUS_UNREACHABLE;
     }
@@ -1213,7 +1318,7 @@ handle_connection_event_shutdown_initiated_by_transport(
                                               props_name,
                                               props_value,
                                               2);
-  enif_send(NULL, &(c_ctx->owner->Pid), NULL, report);
+  send_to_conn_owner(c_ctx, report);
   return QUIC_STATUS_SUCCESS;
 }
 
@@ -1229,7 +1334,7 @@ handle_connection_event_shutdown_initiated_by_peer(
       ATOM_SHUTDOWN,
       enif_make_resource(env, c_ctx),
       enif_make_uint64(env, Event->SHUTDOWN_INITIATED_BY_PEER.ErrorCode));
-  enif_send(NULL, &(c_ctx->owner->Pid), NULL, report);
+  send_to_conn_owner(c_ctx, report);
   return QUIC_STATUS_SUCCESS;
 }
 
@@ -1242,28 +1347,39 @@ handle_connection_event_shutdown_complete(QuicerConnCTX *c_ctx,
   assert(c_ctx->acceptor_queue);
   ACCEPTOR *acc = NULL;
   ErlNifEnv *env = c_ctx->env;
+  // Close acceptor admission before draining: an admitted accept either
+  // enqueues before this point or returns closed.
+  enif_mutex_lock(c_ctx->lock);
+  BOOLEAN was_shutdown_complete = c_ctx->is_shutdown_complete;
+  c_ctx->is_shutdown_complete = TRUE;
+  enif_mutex_unlock(c_ctx->lock);
   TP_CB_3(shutdown_complete,
           (uintptr_t)c_ctx->Connection,
           Event->SHUTDOWN_COMPLETE.AppCloseInProgress);
 
-  ERL_NIF_TERM props_name[] = { ATOM_IS_HANDSHAKE_COMPLETED,
-                                ATOM_IS_PEER_ACKED,
-                                ATOM_IS_APP_CLOSING };
-  ERL_NIF_TERM props_value[]
-      = { ATOM_BOOLEAN(Event->SHUTDOWN_COMPLETE.HandshakeCompleted),
-          ATOM_BOOLEAN(Event->SHUTDOWN_COMPLETE.PeerAcknowledgedShutdown),
-          ATOM_BOOLEAN(Event->SHUTDOWN_COMPLETE.AppCloseInProgress) };
-
-  ERL_NIF_TERM report = make_event_with_props(env,
-                                              ATOM_CLOSED,
-                                              enif_make_resource(env, c_ctx),
-                                              props_name,
-                                              props_value,
-                                              3);
-
-  if (c_ctx->owner)
+  ERL_NIF_TERM report = ATOM_UNDEFINED;
+  // Suppress the owner notification if the connection was never successfully
+  // started (e.g., ConnectionStart failed synchronously and the error path
+  // pre-marked is_shutdown_complete). The caller already knows the start
+  // failed; a second {quic, closed, ...} would be a spurious event.
+  if (!was_shutdown_complete)
     {
-      enif_send(NULL, &(c_ctx->owner->Pid), NULL, report);
+      ERL_NIF_TERM props_name[] = { ATOM_IS_HANDSHAKE_COMPLETED,
+                                    ATOM_IS_PEER_ACKED,
+                                    ATOM_IS_APP_CLOSING };
+      ERL_NIF_TERM props_value[]
+          = { ATOM_BOOLEAN(Event->SHUTDOWN_COMPLETE.HandshakeCompleted),
+              ATOM_BOOLEAN(Event->SHUTDOWN_COMPLETE.PeerAcknowledgedShutdown),
+              ATOM_BOOLEAN(Event->SHUTDOWN_COMPLETE.AppCloseInProgress) };
+
+      report = make_event_with_props(env,
+                                     ATOM_CLOSED,
+                                     enif_make_resource(env, c_ctx),
+                                     props_name,
+                                     props_value,
+                                     3);
+
+      send_to_conn_owner(c_ctx, report);
     }
   //
   // Now inform the stream acceptors
@@ -1293,7 +1409,7 @@ handle_connection_event_local_address_changed(QuicerConnCTX *c_ctx,
                    ATOM_LOCAL_ADDRESS_CHANGED,
                    enif_make_resource(env, c_ctx),
                    enif_make_string(env, addrStr.Address, ERL_NIF_LATIN1));
-  enif_send(NULL, &(c_ctx->owner->Pid), NULL, report);
+  send_to_conn_owner(c_ctx, report);
   return QUIC_STATUS_SUCCESS;
 }
 
@@ -1311,7 +1427,7 @@ handle_connection_event_peer_address_changed(QuicerConnCTX *c_ctx,
                    ATOM_PEER_ADDRESS_CHANGED,
                    enif_make_resource(env, c_ctx),
                    enif_make_string(env, addrStr.Address, ERL_NIF_LATIN1));
-  enif_send(NULL, &(c_ctx->owner->Pid), NULL, report);
+  send_to_conn_owner(c_ctx, report);
   return QUIC_STATUS_SUCCESS;
 }
 
@@ -1363,7 +1479,9 @@ handle_connection_event_peer_stream_started(QuicerConnCTX *c_ctx,
         }
       // We must copy here, otherwise it will become double free
       // for Stream and Connection
+      enif_mutex_lock(c_ctx->lock);
       CxPlatCopyMemory(acc, c_ctx->owner, sizeof(ACCEPTOR));
+      enif_mutex_unlock(c_ctx->lock);
 
       // We set it to passive and let new owner set it to active after handoff
       // but that will buffer more in msquic stack and hit control limit.
@@ -1389,10 +1507,14 @@ handle_connection_event_peer_stream_started(QuicerConnCTX *c_ctx,
 
   ERL_NIF_TERM report = make_event_with_props(
       env, ATOM_NEW_STREAM, eHandle, props_name, props_value, 2);
+  // Delivery publishes the resource. Serialize monitor/callback setup with
+  // ownership transfer by any recipient of that term.
+  enif_mutex_lock(s_ctx->lock);
   if (!enif_send(NULL, acc_pid, NULL, report))
     {
       if (is_orphan)
         {
+          enif_mutex_unlock(s_ctx->lock);
           return selected_owner_unreachable(s_ctx);
         }
       else
@@ -1409,9 +1531,12 @@ handle_connection_event_peer_stream_started(QuicerConnCTX *c_ctx,
           s_ctx->owner = acc;
           if (!acc)
             {
+              enif_mutex_unlock(s_ctx->lock);
               return selected_owner_unreachable(s_ctx);
             }
+          enif_mutex_lock(c_ctx->lock);
           CxPlatCopyMemory(acc, c_ctx->owner, sizeof(ACCEPTOR));
+          enif_mutex_unlock(c_ctx->lock);
           // this is our protocol
           acc->active = ACCEPTOR_RECV_MODE_PASSIVE;
           acc_pid = &(acc->Pid);
@@ -1420,28 +1545,40 @@ handle_connection_event_peer_stream_started(QuicerConnCTX *c_ctx,
               env, ATOM_NEW_STREAM, eHandle, props_name, props_value, 2);
           if (!enif_send(NULL, acc_pid, NULL, report))
             {
+              enif_mutex_unlock(s_ctx->lock);
               return selected_owner_unreachable(s_ctx);
             }
         }
     }
 
-  int mon_res = enif_monitor_process(env, s_ctx, acc_pid, &(s_ctx->owner_mon));
+  int mon_res
+      = enif_monitor_process(NULL, s_ctx, acc_pid, &(s_ctx->owner_mon));
   CXPLAT_FRE_ASSERTMSG(mon_res >= 0, "stream down callback must be defined!");
   if (mon_res == 0)
     {
       s_ctx->is_monitored = TRUE;
-    }
-  else // mon_res > 0
-    {
-      // unlikely
-      // owner pid is dead, but message is sent
-      return selected_owner_unreachable(s_ctx);
     }
 
   s_ctx->is_closed = FALSE;
   CXPLAT_FRE_ASSERTMSG(s_ctx, "s_ctx must be validate");
   MsQuic->SetCallbackHandler(
       Event->PEER_STREAM_STARTED.Stream, stream_callback, s_ctx);
+  enif_mutex_unlock(s_ctx->lock);
+  if (mon_res > 0)
+    {
+      // The resource has escaped; native rejection would invalidate a
+      // handle another process may already be using. Accept, then shut down
+      // through the normal callback/refcount protocol instead.
+      if (QUIC_FAILED(
+              MsQuic->StreamShutdown(Event->PEER_STREAM_STARTED.Stream,
+                                     QUIC_STREAM_SHUTDOWN_FLAG_ABORT
+                                         | QUIC_STREAM_SHUTDOWN_FLAG_IMMEDIATE,
+                                     0)))
+        {
+          MsQuic->ConnectionShutdown(
+              c_ctx->Connection, QUIC_CONNECTION_SHUTDOWN_FLAG_SILENT, 0);
+        }
+    }
   return QUIC_STATUS_SUCCESS;
 }
 
@@ -1453,7 +1590,8 @@ handle_connection_event_streams_available(QuicerConnCTX *c_ctx,
   assert(c_ctx->Connection);
   ErlNifEnv *env = c_ctx->env;
 
-  if (c_ctx->event_mask & QUICER_CONNECTION_EVENT_MASK_NO_STREAMS_AVAILABLE)
+  if (conn_event_enabled(c_ctx,
+                         QUICER_CONNECTION_EVENT_MASK_NO_STREAMS_AVAILABLE))
     {
       TP_CB_3(streams_available, (uintptr_t)c_ctx->Connection, 0);
       return QUIC_STATUS_SUCCESS;
@@ -1474,7 +1612,7 @@ handle_connection_event_streams_available(QuicerConnCTX *c_ctx,
                                               props_name,
                                               props_value,
                                               2);
-  enif_send(NULL, &(c_ctx->owner->Pid), NULL, report);
+  send_to_conn_owner(c_ctx, report);
   return QUIC_STATUS_SUCCESS;
 }
 
@@ -1492,7 +1630,7 @@ handle_connection_event_peer_needs_streams(
                                        ? ATOM_BIDI_STREAMS
                                        : ATOM_UNIDI_STREAMS);
 
-  enif_send(NULL, &(c_ctx->owner->Pid), NULL, report);
+  send_to_conn_owner(c_ctx, report);
   return QUIC_STATUS_SUCCESS;
 }
 
@@ -1556,7 +1694,7 @@ handle_connection_event_resumed(QuicerConnCTX *c_ctx,
 
   ERL_NIF_TERM report = make_event(
       env, ATOM_CONN_RESUMED, enif_make_resource(env, c_ctx), edata);
-  enif_send(NULL, &(c_ctx->owner->Pid), NULL, report);
+  send_to_conn_owner(c_ctx, report);
   return QUIC_STATUS_SUCCESS;
 }
 
@@ -1568,7 +1706,7 @@ handle_connection_event_resumption_ticket_received(
   ErlNifEnv *env = c_ctx->env;
   ERL_NIF_TERM report;
 
-  if (c_ctx->event_mask & QUICER_CONNECTION_EVENT_MASK_NST)
+  if (conn_event_enabled(c_ctx, QUICER_CONNECTION_EVENT_MASK_NST))
     {
       ERL_NIF_TERM ticket;
       unsigned char *ticket_buff = enif_make_new_binary(
@@ -1585,7 +1723,7 @@ handle_connection_event_resumption_ticket_received(
 
           report = make_event(
               env, ATOM_NST_RECEIVED, enif_make_resource(env, c_ctx), ticket);
-          enif_send(NULL, &(c_ctx->owner->Pid), NULL, report);
+          send_to_conn_owner(c_ctx, report);
         }
     }
   else // if QUICER_CONNECTION_EVENT_MASK_NST is unset in event_mask, we
@@ -1626,18 +1764,25 @@ handle_connection_event_peer_certificate_received(QuicerConnCTX *c_ctx,
   X509 *cert = (X509 *)Event->PEER_CERTIFICATE_RECEIVED.Certificate;
   X509_STORE_CTX *chains = Event->PEER_CERTIFICATE_RECEIVED.Chain;
 
-  // Preserve cert in ctx
-  if (c_ctx->peer_cert)
+  // Publish the retained certificate under the same lock as peercert1.
+  // The event's certificate remains owned by MsQuic throughout this callback.
+  X509 *new_cert = X509_dup(cert);
+  if (cert && !new_cert)
     {
-      X509_free(c_ctx->peer_cert);
+      return QUIC_STATUS_OUT_OF_MEMORY;
     }
-  c_ctx->peer_cert = X509_dup(cert);
+  enif_mutex_lock(c_ctx->lock);
+  X509 *old_cert = c_ctx->peer_cert;
+  c_ctx->peer_cert = new_cert;
+  BOOLEAN custom_verify = c_ctx->custom_verify;
+  enif_mutex_unlock(c_ctx->lock);
+  X509_free(old_cert);
 
-  if (c_ctx->custom_verify)
+  if (custom_verify)
     {
       ErlNifEnv *env = c_ctx->env;
       ERL_NIF_TERM ConnHandle = enif_make_resource(env, c_ctx);
-      ERL_NIF_TERM DerCert = x509_cert_to_ebinary(env, c_ctx->peer_cert);
+      ERL_NIF_TERM DerCert = x509_cert_to_ebinary(env, cert);
 
       ERL_NIF_TERM report = make_event(
           env,
@@ -1645,7 +1790,7 @@ handle_connection_event_peer_certificate_received(QuicerConnCTX *c_ctx,
           ConnHandle,
           enif_make_tuple2(env, DerCert, x509_ctx_to_cert_chain(env, chains)));
 
-      if (!enif_send(NULL, &c_ctx->owner->Pid, NULL, report))
+      if (!send_to_conn_owner(c_ctx, report))
         {
           // handshake should fail, thus NO Pending cert validation..
           return QUIC_STATUS_UNREACHABLE;
@@ -1785,10 +1930,6 @@ get_connectionsX(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
   put_conn_handles(env, res);
   put_reg_handle(r_ctx); // get_connectionsX
 
-  if (argc == 0) // use global registration
-    {
-      pthread_mutex_unlock(&GRegLock);
-    }
   return res;
 }
 
@@ -1827,10 +1968,6 @@ count_reg_connsX(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
   put_reg_handle(r_ctx); // conn count
 
 exit:
-  if (argc == 0) // use global registration
-    {
-      pthread_mutex_unlock(&GRegLock);
-    }
   return res;
 }
 

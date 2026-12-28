@@ -51,6 +51,8 @@ ERL_NIF_TERM
 async_handshake_X(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]);
 
 QUIC_STATUS continue_connection_handshake(QuicerConnCTX *c_ctx);
+// Serialized callbacks only; send and owner transfer share the context mutex.
+int send_to_conn_owner(QuicerConnCTX *c_ctx, ERL_NIF_TERM report);
 
 ERL_NIF_TERM
 peercert1(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]);
