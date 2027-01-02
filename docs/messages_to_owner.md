@@ -178,7 +178,7 @@ in `start_flag` while starting the stream.
 {quic, peer_accepted, stream_handle(), undefined}
 ```
 
-Also see [start_complete](#start_complete)
+Also see [start_completed](#start_completed)
 
 ### continue for passive receive
 
